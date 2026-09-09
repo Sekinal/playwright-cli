@@ -5,5 +5,8 @@
 !browserProviders.js
 !cliEnhancements.js
 !scraper.js
+!firefoxBidi.js
+!firefoxBidiPreload.js
+!FIREFOX.md
 !skillCheck.js
 !skills/**

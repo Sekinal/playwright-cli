@@ -69,7 +69,9 @@ async function main() {
     }
     return;
   }
-  const providerConfig = await configureBrowserProvider({ command, sessionModule });
+  const { configureFirefoxBidi } = require('./firefoxBidi');
+  const firefoxBidi = configureFirefoxBidi(argv, sessionModule);
+  const providerConfig = firefoxBidi ? { enabled: false } : await configureBrowserProvider({ command, sessionModule });
   configureCliEnhancements({ argv, command, providerConfig, sessionModule, outputModule, help });
   await notifyAboutUpdate(command).catch(() => {});
   await program({ embedderVersion: packageJson.version });

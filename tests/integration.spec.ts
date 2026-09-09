@@ -18,9 +18,143 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { execFileSync, spawn } from 'child_process';
+import { createHash } from 'crypto';
 import { test, expect } from '@playwright/test';
+import { firefoxFixture, downloadWithBrowserDefaults } from './firefoxFixture';
 
 const cloakBrowserVersion: string = JSON.parse(fs.readFileSync(path.join(__dirname, '../package-lock.json'), 'utf8')).packages['node_modules/cloakbrowser'].version;
+
+test('Firefox BiDi rejects unsafe endpoints and requires explicit whole-browser intent', async () => {
+  const { validateEndpoint, assertSupportedVersion } = require('../firefoxBidi');
+  for (const endpoint of ['ws://example.com:9222/session', 'ws://localhost:9222/session', 'http://127.0.0.1:9222/session', 'ws://user:password@127.0.0.1:9222/session', 'ws://127.0.0.1:9222/session?token=secret'])
+    expect(() => validateEndpoint(endpoint)).toThrow(/endpoint/i);
+  expect(validateEndpoint('ws://127.0.0.1:9222/session')).toBe('ws://127.0.0.1:9222/session');
+  expect(() => assertSupportedVersion('0.0.0')).toThrow(/requires playwright-core/);
+  const result = await runCli('open', '--firefox-bidi=ws://127.0.0.1:9222/session');
+  expect(result.exitCode).toBe(1);
+  expect(result.error).toContain('--allow-whole-browser');
+  const help = await runCli('attach', '--firefox-bidi=ws://127.0.0.1:1/session', '--allow-whole-browser', '--help');
+  expect(help.exitCode).toBe(0);
+  expect(help.output).not.toContain('attached to');
+});
+
+test('Firefox BiDi genuine CLI attaches existing tabs and safely reconnects', async () => {
+  test.skip(process.platform !== 'linux' || !fs.existsSync('/usr/bin/firefox'), 'Stock Firefox isolated fixture requires Linux Firefox and bubblewrap');
+  test.setTimeout(120000);
+  const fixture = await firefoxFixture(test.info().outputPath('firefox'));
+  const session = '-s=firefox-bidi-genuine';
+  try {
+    const opened = await runCli(session, 'attach', `--firefox-bidi=${fixture.endpoint}`, '--allow-whole-browser');
+    expect(opened, opened.error).toEqual(expect.objectContaining({ exitCode: 0 }));
+    const clicked = await runCli(session, 'run-code', `async page => { await page.getByRole('button', {name:'Trusted click',exact:true}).click(); return {trusted: await page.locator('output').textContent(), pages:page.context().pages().length}; }`);
+    expect(clicked, clicked.error).toEqual(expect.objectContaining({ exitCode: 0, output: expect.stringContaining('true') }));
+    expect(clicked.output).toMatch(/"pages":\s*1/);
+    expect(clicked.output).toContain('"trusted":"true"');
+    const sentinel = await runCli(session, 'run-code', 'async page => page.evaluate(() => window.sentinel)');
+    const conflict = await runCli('-s=firefox-bidi-conflict', 'attach', `--firefox-bidi=${fixture.endpoint}`, '--allow-whole-browser');
+    expect(conflict.exitCode).toBe(1);
+    expect(conflict.error).toContain('Maximum number of active sessions');
+    const frame = await runCli(session, 'run-code', `async page => { await page.frameLocator('iframe').getByRole('button').click(); return page.frameLocator('iframe').getByRole('button').textContent(); }`);
+    expect(frame, frame.error).toEqual(expect.objectContaining({ exitCode: 0, output: expect.stringContaining('true') }));
+    const popup = await runCli(session, 'run-code', `async page => { const opened=page.waitForEvent('popup'); await page.getByRole('link',{name:'Popup',exact:true}).click(); const child=await opened; await child.waitForLoadState(); const url=child.url(); await child.close(); return url; }`);
+    expect(popup, popup.error).toEqual(expect.objectContaining({ exitCode: 0, output: expect.stringContaining('/popup') }));
+    const dialog = await runCli(session, 'click', "getByRole('button', { name: 'Dialog', exact: true })");
+    expect(dialog, dialog.error).toEqual(expect.objectContaining({ exitCode: 0, output: expect.stringContaining('fixture dialog') }));
+    expect((await runCli(session, 'dialog-accept')).exitCode).toBe(0);
+    const uploadPath = test.info().outputPath('upload.txt');
+    fs.writeFileSync(uploadPath, 'synthetic upload');
+    const upload = await runCli(session, 'run-code', `async page => { await page.getByLabel('Upload').setInputFiles(${JSON.stringify(uploadPath)}); return page.getByLabel('Upload').evaluate(el=>el.files[0].name); }`);
+    expect(upload, upload.error).toEqual(expect.objectContaining({ exitCode: 0, output: expect.stringContaining('upload.txt') }));
+    const destination = test.info().outputPath('saved.txt');
+    const download = await runCli(session, 'run-code', `async page => { const pending=page.waitForEvent('download'); await page.getByRole('link',{name:'Download',exact:true}).click(); const file=await pending; await file.saveAs(${JSON.stringify(destination)}); return await file.failure(); }`);
+    expect(download, download.error).toEqual(expect.objectContaining({ exitCode: 0 }));
+    expect(fs.readFileSync(destination, 'utf8')).toBe('synthetic attachment\n');
+    expect(fixture.loads()).toBe(1);
+    expect((await runCli(session, 'close')).exitCode).toBe(0);
+    expect(fixture.running()).toBe(true);
+    await downloadWithBrowserDefaults(fixture.endpoint, fixture.url);
+    expect(fs.readFileSync(path.join(fixture.defaultDownloads, 'fixture.txt'), 'utf8')).toBe('synthetic attachment\n');
+    const reopened = await runCli(session, 'attach', `--firefox-bidi=${fixture.endpoint}`, '--allow-whole-browser');
+    expect(reopened, reopened.error).toEqual(expect.objectContaining({ exitCode: 0 }));
+    const state = await runCli(session, 'run-code', `async page => ({trusted:await page.locator('output').textContent(),pages:page.context().pages().length})`);
+    expect(state.output).toContain('true');
+    expect(state.output).toMatch(/"pages":\s*1/);
+    const sentinelAfter = await runCli(session, 'run-code', 'async page => page.evaluate(() => window.sentinel)');
+    expect(sentinelAfter.output).toBe(sentinel.output);
+    expect(fixture.loads()).toBe(1);
+    expect((await runCli(session, 'goto', `${fixture.url}next`)).exitCode).toBe(0);
+    expect((await runCli(session, 'detach')).exitCode).toBe(0);
+    expect(fixture.running()).toBe(true);
+  } finally {
+    await runCli(session, 'close');
+    await fixture.stop();
+  }
+});
+
+test('Firefox BiDi preload configuration is scoped to daemon startup', async () => {
+  const modulePath = path.join(__dirname, '../firefoxBidi.js');
+  const result = execFileSync(process.execPath, ['-e', `
+    const { configureFirefoxBidi }=require(${JSON.stringify(modulePath)});
+    const before=process.env.NODE_OPTIONS;
+    const beforeEndpoint=process.env.STEALTH_FIREFOX_BIDI_ENDPOINT;
+    let during=false;
+    const original=async()=>{during=process.env.NODE_OPTIONS.includes('firefoxBidiPreload') && process.env.STEALTH_FIREFOX_BIDI_ENDPOINT==='ws://127.0.0.1:9222/session';};
+    const sessionModule={Session:{startDaemon:original}};
+    configureFirefoxBidi(['attach','--firefox-bidi=ws://127.0.0.1:9222/session','--allow-whole-browser'],sessionModule);
+    const unchangedBefore=process.env.NODE_OPTIONS===before;
+    sessionModule.Session.startDaemon().then(()=>console.log(JSON.stringify({during,unchangedBefore,restored:process.env.NODE_OPTIONS===before && process.env.STEALTH_FIREFOX_BIDI_ENDPOINT===beforeEndpoint && sessionModule.Session.startDaemon===original})));
+  `], { encoding: 'utf8' });
+  expect(JSON.parse(result)).toEqual({ during: true, unchangedBefore: true, restored: true });
+});
+
+test('Firefox BiDi partial initialization failure releases only its own native session', async () => {
+  test.skip(process.platform !== 'linux' || !fs.existsSync('/usr/bin/firefox'), 'Stock Firefox isolated fixture requires Linux Firefox and bubblewrap');
+  const fixture = await firefoxFixture(test.info().outputPath('firefox'));
+  const core = require('playwright-core/lib/coreBundle');
+  const { attachFirefox } = require('../firefoxBidi');
+  const prototype = core.server.BrowserContext.prototype;
+  const initialize = prototype.initialize;
+  try {
+    prototype.initialize = function(this: { _browser: { options: { firefoxBidiAttachment?: unknown } } }, ...args: unknown[]) {
+      if (this._browser.options.firefoxBidiAttachment) throw new Error('synthetic post-session initialization failure');
+      return initialize.apply(this, args);
+    };
+    await expect(attachFirefox(fixture.endpoint, test.info().outputPath('artifacts'))).rejects.toThrow('synthetic post-session initialization failure');
+    prototype.initialize = initialize;
+    const browser = await attachFirefox(fixture.endpoint, test.info().outputPath('artifacts'));
+    await browser.close();
+    expect(fixture.running()).toBe(true);
+  } finally {
+    prototype.initialize = initialize;
+    await fixture.stop();
+  }
+});
+
+test('Firefox BiDi bounds a stalled native protocol initialization', async () => {
+  test.setTimeout(25000);
+  const { attachFirefox } = require('../firefoxBidi');
+  const sockets = new Set<import('stream').Duplex>();
+  const server = http.createServer();
+  server.on('upgrade', (request, socket) => {
+    sockets.add(socket);
+    const key = request.headers['sec-websocket-key'];
+    const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    // Deliberately accept the connection but never answer session.new.
+    socket.on('data', () => {});
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Fixture address unavailable');
+  const started = Date.now();
+  try {
+    await expect(attachFirefox(`ws://127.0.0.1:${address.port}/session`, test.info().outputPath('artifacts'))).rejects.toThrow(/initialization timed out/);
+    expect(Date.now() - started).toBeLessThan(20000);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
 
 type CliResult = {
   output: string;
@@ -1739,6 +1873,7 @@ test('published package includes the scrape runtime', async () => {
   const packages: Record<string, { files: { path: string }[] }> = JSON.parse(output);
   expect(Object.values(packages)[0].files.map(file => file.path)).toEqual(expect.arrayContaining([
     'playwright-cli.js', 'browserProviders.js', 'cliEnhancements.js', 'scraper.js',
+    'firefoxBidi.js', 'firefoxBidiPreload.js', 'FIREFOX.md',
   ]));
 });
 
