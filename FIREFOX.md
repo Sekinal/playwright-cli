@@ -2,7 +2,7 @@
 
 This opt-in backend uses real Playwright WebDriver BiDi, including actual Page,
 Locator and Download objects. It is not stealth Chromium, CDP emulation, or the
-separate custom Firefox DOM connector. Default CloakBrowser behavior is unchanged.
+separate custom Firefox DOM connector. Default Patchright behavior is unchanged.
 
 ## Prerequisites and explicit consent
 
@@ -31,6 +31,27 @@ Firefox and existing tabs running. Reattach with the same endpoint afterwards.
 Normal commands such as `goto`, `tab-close`, form submission and `run-code`
 remain consequential browser actions; disconnect does not undo those actions.
 
+### Preserve native downloads (unloaded-tab workaround)
+
+On Firefox 153, applying a user-context download override can fail with
+`originAttributes, bc is null` when an unloaded tab has no browsing context.
+To attach without applying any download override:
+
+```sh
+stealth-web-cli -s=firefox attach --firefox-bidi=ws://127.0.0.1:9222/session --allow-whole-browser --preserve-downloads
+```
+
+This explicit mode uses the existing Firefox download preferences, including
+save prompts. It does **not** wake unloaded tabs, set global download behavior,
+or ignore a failed configuration command: that command is not sent. A native
+`downloadEnd` event must report a completed, readable absolute filepath before
+the adapter copies bytes into a unique private artifact directory. Genuine
+Playwright `Download.saveAs()` and `Download.path()` refer to that copy;
+`Download.delete()` cannot delete the native original. Duplicate filenames do
+not overwrite previous artifacts. Canceled downloads and missing paths fail
+explicitly. Originals remain in Firefox's normal download location after detach.
+This mode does not change the other browser-wide subscriptions described below.
+
 ## Security and scope
 
 - `--allow-whole-browser` is required on every attachment. This is NOT a
@@ -41,7 +62,8 @@ remain consequential browser actions; disconnect does not undo those actions.
   authentication: do not expose or forward them onto a network.
 - Playwright subscribes to browser-wide events, installs authentication
   interception and response collection, and changes default-context download
-  behavior to save into its artifact directory. These are session-level changes
+  behavior to save into its artifact directory (unless `--preserve-downloads`
+  is explicitly selected). These are session-level changes
   affecting other tabs in the same context while attached.
 - Graceful cleanup sends native `session.end` before closing the transport.
   Initialization is bounded to 15 seconds after connecting; session teardown
@@ -50,6 +72,11 @@ remain consequential browser actions; disconnect does not undo those actions.
   A killed daemon or machine crash may leave an active native session; restarting
   the browser may then be necessary. Never end an unknown existing session to
   force attachment.
+- Existing-document readiness probes run concurrently with a one-second bound.
+  A suspended or unresponsive frame no longer blocks attachment to usable tabs;
+  timed-out probes produce a count-only warning and do not invent a loaded state.
+  Other initialization failures still fail explicitly. Timeout diagnostics name
+  the initialization phase and pending protocol methods, never request payloads.
 - The adapter does not export cookies or save authentication automatically.
   The full browser API still has sensitive capabilities, so run only trusted
   automation. CLI snapshots and explicitly requested artifacts may contain
@@ -75,6 +102,18 @@ is not implemented. Use CLI `dialog-accept`/`dialog-dismiss` for modal dialogs;
 custom handlers inside `run-code` can leave upstream CLI modal bookkeeping stale.
 Firefox containers, private windows, service workers and browser extensions
 have not received the same integration coverage. Do not assume Chrome parity.
+
+Ordinary background operation should not require `bringToFront()`. Regression
+coverage also delays page timers in a synthetic document: CLI settling waits use
+host timers only for explicitly attached Firefox contexts, preserving the same
+delay without changing the website's timers or browser preferences. This fixes
+that reproduced delay mechanism, not every native subscription/navigation stall.
+See [MDN background timer throttling](https://developer.mozilla.org/en-US/docs/Web/API/Window/setTimeout#timeouts_in_inactive_tabs).
+Coverage includes repeated navigation and locator actions with another tab left
+foregrounded in a disposable Firefox on a virtual X display. This does not yet
+establish behavior for every window-manager/minimized-window combination. Keep
+the Firefox process running: closing the browser itself ends native attachment.
+The adapter does not restart it headlessly or copy the signed-in profile.
 
 An ordinary Firefox extension cannot activate RemoteAgent in this installed
 release. Newer Mozilla main source includes an experimental **Nightly-only**

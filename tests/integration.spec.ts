@@ -20,12 +20,13 @@ import path from 'path';
 import { execFileSync, spawn } from 'child_process';
 import { createHash } from 'crypto';
 import { test, expect } from '@playwright/test';
-import { firefoxFixture, downloadWithBrowserDefaults } from './firefoxFixture';
+import { firefoxFixture, downloadWithBrowserDefaults, stalledReadinessProxy } from './firefoxFixture';
 
-const cloakBrowserVersion: string = JSON.parse(fs.readFileSync(path.join(__dirname, '../package-lock.json'), 'utf8')).packages['node_modules/cloakbrowser'].version;
+const patchrightVersion: string = JSON.parse(fs.readFileSync(path.join(__dirname, '../package-lock.json'), 'utf8')).packages['node_modules/patchright-core'].version;
 
 test('Firefox BiDi rejects unsafe endpoints and requires explicit whole-browser intent', async () => {
-  const { validateEndpoint, assertSupportedVersion } = require('../firefoxBidi');
+  const { validateEndpoint, assertSupportedVersion, configureFirefoxBidi } = require('../firefoxBidi');
+  expect(() => configureFirefoxBidi(['attach', '--preserve-downloads'], { Session: {} })).toThrow(/requires explicit Firefox/);
   for (const endpoint of ['ws://example.com:9222/session', 'ws://localhost:9222/session', 'http://127.0.0.1:9222/session', 'ws://user:password@127.0.0.1:9222/session', 'ws://127.0.0.1:9222/session?token=secret'])
     expect(() => validateEndpoint(endpoint)).toThrow(/endpoint/i);
   expect(validateEndpoint('ws://127.0.0.1:9222/session')).toBe('ws://127.0.0.1:9222/session');
@@ -91,20 +92,202 @@ test('Firefox BiDi genuine CLI attaches existing tabs and safely reconnects', as
   }
 });
 
+test('Firefox BiDi preserved downloads avoid broken configuration and retain originals', async () => {
+  test.setTimeout(45000);
+  test.skip(process.platform !== 'linux' || !fs.existsSync('/usr/bin/firefox'), 'Requires isolated Firefox');
+  const fixture = await firefoxFixture(test.info().outputPath('firefox'));
+  const proxy = await stalledReadinessProxy(fixture.endpoint, { stallReadiness: false, rejectDownloadConfiguration: true });
+  const { attachFirefox } = require('../firefoxBidi');
+  let browser;
+  try {
+    browser = await attachFirefox(proxy.endpoint, test.info().outputPath('artifacts'), { preserveDownloads: true });
+    const page = browser.contexts()[0].pages()[0];
+    await page.getByRole('button', { name: 'Trusted click', exact: true }).click();
+    expect(await page.locator('output').textContent()).toBe('true');
+    const paths: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const pending = page.waitForEvent('download');
+      await page.getByRole('link', { name: 'Download', exact: true }).click();
+      const download = await pending;
+      expect(await download.failure()).toBeNull();
+      const saved = await download.path();
+      expect(fs.readFileSync(saved, 'utf8')).toBe('synthetic attachment\n');
+      paths.push(saved);
+      await download.delete();
+    }
+    expect(paths[0]).not.toBe(paths[1]);
+    expect(fs.readFileSync(path.join(fixture.defaultDownloads, 'fixture.txt'), 'utf8')).toBe('synthetic attachment\n');
+    expect(fs.readdirSync(fixture.defaultDownloads)).toHaveLength(2);
+    expect(proxy.downloadConfigurations()).toBe(0);
+    expect(proxy.activations()).toBe(0);
+  } finally {
+    await browser?.close();
+    await proxy.stop();
+    await fixture.stop();
+  }
+});
+
+test('Firefox BiDi CLI explicitly preserves native downloads through reconnect', async () => {
+  test.setTimeout(45000);
+  test.skip(process.platform !== 'linux' || !fs.existsSync('/usr/bin/firefox'), 'Requires isolated Firefox');
+  const fixture = await firefoxFixture(test.info().outputPath('firefox'));
+  const proxy = await stalledReadinessProxy(fixture.endpoint, { stallReadiness: false, rejectDownloadConfiguration: true });
+  const session = '-s=firefox-bidi-native-downloads';
+  try {
+    for (let i = 0; i < 2; i++) {
+      const result = await runCli(session, 'attach', `--firefox-bidi=${proxy.endpoint}`, '--allow-whole-browser', '--preserve-downloads');
+      expect(result.exitCode, result.error).toBe(0);
+      const destination = test.info().outputPath(`native-${i}.txt`);
+      const downloaded = await runCli(session, 'run-code', `async page => { const pending=page.waitForEvent('download'); await page.getByRole('link',{name:'Download',exact:true}).click(); const file=await pending; await file.saveAs(${JSON.stringify(destination)}); return await file.failure(); }`);
+      expect(downloaded.exitCode, downloaded.error).toBe(0);
+      expect(fs.readFileSync(destination, 'utf8')).toBe('synthetic attachment\n');
+      expect((await runCli(session, 'close')).exitCode).toBe(0);
+    }
+    expect(proxy.downloadConfigurations()).toBe(0);
+    expect(fixture.loads()).toBe(1);
+    expect(fs.readdirSync(fixture.defaultDownloads)).toHaveLength(2);
+  } finally {
+    await runCli(session, 'close');
+    await proxy.stop();
+    await fixture.stop();
+  }
+});
+
+for (const downloadEnd of ['missing-path', 'canceled'] as const) {
+  test(`Firefox BiDi preserved downloads fail closed for ${downloadEnd}`, async () => {
+    test.skip(process.platform !== 'linux' || !fs.existsSync('/usr/bin/firefox'), 'Requires isolated Firefox');
+    const fixture = await firefoxFixture(test.info().outputPath('firefox'));
+    const proxy = await stalledReadinessProxy(fixture.endpoint, { stallReadiness: false, downloadEnd });
+    const { attachFirefox } = require('../firefoxBidi');
+    let browser;
+    try {
+      browser = await attachFirefox(proxy.endpoint, test.info().outputPath('artifacts'), { preserveDownloads: true });
+      const page = browser.contexts()[0].pages()[0];
+      const pending = page.waitForEvent('download');
+      await page.getByRole('link', { name: 'Download', exact: true }).click();
+      const download = await pending;
+      expect(await download.failure()).toContain(downloadEnd === 'canceled' ? 'canceled' : 'Could not copy');
+      await expect(download.saveAs(test.info().outputPath('must-not-exist.txt'))).rejects.toThrow();
+      expect(fs.existsSync(test.info().outputPath('must-not-exist.txt'))).toBe(false);
+      expect(fs.readFileSync(path.join(fixture.defaultDownloads, 'fixture.txt'), 'utf8')).toBe('synthetic attachment\n');
+    } finally {
+      await browser?.close();
+      await proxy.stop();
+      await fixture.stop();
+    }
+  });
+}
+
+test('Firefox BiDi CLI settling does not depend on page timers', async () => {
+  test.setTimeout(30000);
+  test.skip(process.platform !== 'linux' || !fs.existsSync('/usr/bin/firefox'), 'Stock Firefox isolated fixture requires Linux Firefox and bubblewrap');
+  const fixture = await firefoxFixture(test.info().outputPath('firefox'));
+  const session = '-s=firefox-bidi-page-timers';
+  try {
+    expect((await runCli(session, 'attach', `--firefox-bidi=${fixture.endpoint}`, '--allow-whole-browser')).exitCode).toBe(0);
+    const started = Date.now();
+    const result = await runCli(session, 'run-code', `async page => {
+      await page.evaluate(() => {
+        const original = window.setTimeout.bind(window);
+        window.setTimeout = (handler, delay, ...args) => original(handler, delay === 500 ? 4000 : delay, ...args);
+      });
+      return 'synthetic page timer delayed';
+    }`);
+    expect(result.exitCode, result.error).toBe(0);
+    expect(result.output).toContain('synthetic page timer delayed');
+    expect(Date.now() - started).toBeGreaterThanOrEqual(500);
+    expect(Date.now() - started).toBeLessThan(3000);
+  } finally {
+    await runCli(session, 'close');
+    await fixture.stop();
+  }
+});
+
+test('Firefox BiDi settling hook preserves other contexts', async () => {
+  const preload = path.join(__dirname, '../firefoxBidiPreload.js');
+  const result = execFileSync(process.execPath, ['-e', `
+    const core=require('playwright-core/lib/coreBundle');
+    const calls=[];
+    core.tools.Tab.prototype.waitForTimeout=async function(time){calls.push(time);};
+    process.argv[1]='/synthetic/cliDaemon.js';
+    process.env.STEALTH_FIREFOX_BIDI_ENDPOINT='ws://127.0.0.1:9222/session';
+    require(${JSON.stringify(preload)});
+    core.tools.Tab.prototype.waitForTimeout.call({page:{context:()=>({})}},123).then(()=>console.log(JSON.stringify(calls)));
+  `], { encoding: 'utf8' });
+  expect(JSON.parse(result)).toEqual([123]);
+});
+
 test('Firefox BiDi preload configuration is scoped to daemon startup', async () => {
   const modulePath = path.join(__dirname, '../firefoxBidi.js');
   const result = execFileSync(process.execPath, ['-e', `
     const { configureFirefoxBidi }=require(${JSON.stringify(modulePath)});
     const before=process.env.NODE_OPTIONS;
     const beforeEndpoint=process.env.STEALTH_FIREFOX_BIDI_ENDPOINT;
+    const beforeDownloads=process.env.STEALTH_FIREFOX_BIDI_PRESERVE_DOWNLOADS;
     let during=false;
-    const original=async()=>{during=process.env.NODE_OPTIONS.includes('firefoxBidiPreload') && process.env.STEALTH_FIREFOX_BIDI_ENDPOINT==='ws://127.0.0.1:9222/session';};
+    const original=async()=>{during=process.env.NODE_OPTIONS.includes('firefoxBidiPreload') && process.env.STEALTH_FIREFOX_BIDI_ENDPOINT==='ws://127.0.0.1:9222/session' && process.env.STEALTH_FIREFOX_BIDI_PRESERVE_DOWNLOADS==='1';};
     const sessionModule={Session:{startDaemon:original}};
-    configureFirefoxBidi(['attach','--firefox-bidi=ws://127.0.0.1:9222/session','--allow-whole-browser'],sessionModule);
+    configureFirefoxBidi(['attach','--firefox-bidi=ws://127.0.0.1:9222/session','--allow-whole-browser','--preserve-downloads'],sessionModule);
     const unchangedBefore=process.env.NODE_OPTIONS===before;
-    sessionModule.Session.startDaemon().then(()=>console.log(JSON.stringify({during,unchangedBefore,restored:process.env.NODE_OPTIONS===before && process.env.STEALTH_FIREFOX_BIDI_ENDPOINT===beforeEndpoint && sessionModule.Session.startDaemon===original})));
+    sessionModule.Session.startDaemon().then(()=>console.log(JSON.stringify({during,unchangedBefore,restored:process.env.NODE_OPTIONS===before && process.env.STEALTH_FIREFOX_BIDI_ENDPOINT===beforeEndpoint && process.env.STEALTH_FIREFOX_BIDI_PRESERVE_DOWNLOADS===beforeDownloads && sessionModule.Session.startDaemon===original})));
   `], { encoding: 'utf8' });
   expect(JSON.parse(result)).toEqual({ during: true, unchangedBefore: true, restored: true });
+});
+
+test('Firefox BiDi locators remain usable across repeated document navigation', async () => {
+  test.skip(process.platform !== 'linux' || !fs.existsSync('/usr/bin/firefox'), 'Stock Firefox isolated fixture requires Linux Firefox and bubblewrap');
+  test.setTimeout(60000);
+  const fixture = await firefoxFixture(test.info().outputPath('firefox'), { headed: true });
+  const proxy = await stalledReadinessProxy(fixture.endpoint, { stallReadiness: false });
+  const { attachFirefox } = require('../firefoxBidi');
+  let browser: import('playwright').Browser | undefined;
+  try {
+    browser = await attachFirefox(proxy.endpoint, test.info().outputPath('artifacts'));
+    const page = browser!.contexts()[0].pages()[0];
+    const foreground = await browser!.contexts()[0].newPage();
+    await foreground.goto(`${fixture.url}other-project`);
+    await foreground.bringToFront();
+    const activations = proxy.activations();
+    // Native automation can expose inactive documents as visible. Keep the
+    // unrelated tab foregrounded without relying on visibilityState as a tab ID.
+    for (let i = 0; i < 3; i++) {
+      await page.goto(`${fixture.url}next?iteration=${i}`, { timeout: 10000 });
+      expect(await page.getByRole('button', { name: 'Trusted click', exact: true }).evaluate(button => button.textContent, undefined, { timeout: 3000 })).toBe('Trusted click');
+      await page.getByRole('button', { name: 'Trusted click', exact: true }).click({ timeout: 3000 });
+      expect(await page.locator('output').textContent({ timeout: 3000 })).toBe('true');
+    }
+    const pending = page.waitForEvent('download');
+    await page.getByRole('link', { name: 'Download', exact: true }).click({ timeout: 3000 });
+    const download = await pending;
+    const saved = test.info().outputPath('background-download.txt');
+    await download.saveAs(saved);
+    expect(fs.readFileSync(saved, 'utf8')).toBe('synthetic attachment\n');
+    expect(proxy.activations()).toBe(activations);
+  } finally {
+    await browser?.close();
+    await proxy.stop();
+    await fixture.stop();
+  }
+});
+
+test('Firefox BiDi a stalled readiness probe does not block usable tabs', async () => {
+  test.skip(process.platform !== 'linux' || !fs.existsSync('/usr/bin/firefox'), 'Stock Firefox isolated fixture requires Linux Firefox and bubblewrap');
+  test.setTimeout(30000);
+  const fixture = await firefoxFixture(test.info().outputPath('firefox'));
+  const proxy = await stalledReadinessProxy(fixture.endpoint);
+  const { attachFirefox } = require('../firefoxBidi');
+  let browser: import('playwright').Browser | undefined;
+  try {
+    browser = await attachFirefox(proxy.endpoint, test.info().outputPath('artifacts'));
+    expect(proxy.stalled()).toBeGreaterThan(0);
+    const page = browser!.contexts()[0].pages()[0];
+    await page.getByRole('button', { name: 'Trusted click', exact: true }).click({ timeout: 3000 });
+    expect(await page.locator('output').textContent()).toBe('true');
+  } finally {
+    await browser?.close();
+    await proxy.stop();
+    await fixture.stop();
+  }
 });
 
 test('Firefox BiDi partial initialization failure releases only its own native session', async () => {
@@ -130,6 +313,29 @@ test('Firefox BiDi partial initialization failure releases only its own native s
   }
 });
 
+test('Firefox BiDi subscription timeout ends its session and permits reconnection', async () => {
+  test.setTimeout(35000);
+  test.skip(process.platform !== 'linux' || !fs.existsSync('/usr/bin/firefox'), 'Stock Firefox isolated fixture requires Linux Firefox and bubblewrap');
+  const fixture = await firefoxFixture(test.info().outputPath('firefox'));
+  const proxy = await stalledReadinessProxy(fixture.endpoint, { stallReadiness: false, stallSubscription: true });
+  const { attachFirefox } = require('../firefoxBidi');
+  let browser: import('playwright-core').Browser | undefined;
+  try {
+    await expect(attachFirefox(proxy.endpoint, test.info().outputPath('artifacts'))).rejects.toThrow(/native session setup; pending methods: session.subscribe/);
+    expect(proxy.stalled()).toBe(1);
+    expect(proxy.sessionEnds()).toBe(1);
+    browser = await attachFirefox(fixture.endpoint, test.info().outputPath('reconnected'));
+    const page = browser!.contexts()[0].pages().find(page => page.url() === fixture.url)!;
+    await page.getByRole('button', { name: 'Trusted click', exact: true }).click({ timeout: 3000 });
+    expect(await page.locator('output').textContent()).toBe('true');
+    expect(fixture.running()).toBe(true);
+  } finally {
+    await browser?.close();
+    await proxy.stop();
+    await fixture.stop();
+  }
+});
+
 test('Firefox BiDi bounds a stalled native protocol initialization', async () => {
   test.setTimeout(25000);
   const { attachFirefox } = require('../firefoxBidi');
@@ -148,7 +354,7 @@ test('Firefox BiDi bounds a stalled native protocol initialization', async () =>
   if (!address || typeof address === 'string') throw new Error('Fixture address unavailable');
   const started = Date.now();
   try {
-    await expect(attachFirefox(`ws://127.0.0.1:${address.port}/session`, test.info().outputPath('artifacts'))).rejects.toThrow(/initialization timed out/);
+    await expect(attachFirefox(`ws://127.0.0.1:${address.port}/session`, test.info().outputPath('artifacts'))).rejects.toThrow(/initialization timed out during native session setup; pending methods: session.new/);
     expect(Date.now() - started).toBeLessThan(20000);
   } finally {
     for (const socket of sockets) socket.destroy();
@@ -176,7 +382,7 @@ async function runCliWithOptions(options: { env?: NodeJS.ProcessEnv, cwd?: strin
     const childProcess = spawn(process.execPath, [cliPath, ...args], {
       env: {
         ...process.env,
-        PLAYWRIGHT_CLI_BROWSER_PROVIDER: process.env.PLAYWRIGHT_CLI_BROWSER_PROVIDER || 'cloakbrowser',
+        PLAYWRIGHT_CLI_BROWSER_PROVIDER: process.env.PLAYWRIGHT_CLI_BROWSER_PROVIDER || 'patchright',
         PLAYWRIGHT_CLI_INSTALLATION_FOR_TEST: test.info().outputPath(),
         PWTEST_DAEMON_SESSION_DIR: path.join(test.info().outputPath(), 'daemon'),
         NO_UPDATE_NOTIFIER: '1',
@@ -233,11 +439,11 @@ test('warns when installed skill is out of date', async ({}) => {
 test('browser provider selection respects explicit config', async ({}) => {
   const providers = require('../browserProviders');
 
-  expect(providers.resolveProvider(undefined)).toBe('cloakbrowser');
-  expect(providers.resolveProvider('cloakbrowser')).toBe('cloakbrowser');
-  expect(() => providers.resolveProvider('patchright')).toThrow(/removed/);
+  expect(providers.resolveProvider(undefined)).toBe('patchright');
+  expect(providers.resolveProvider('patchright')).toBe('patchright');
+  expect(() => providers.resolveProvider('cloakbrowser')).toThrow(/removed/);
   expect(() => providers.resolveProvider('camoufox')).toThrow(/removed/);
-  expect(() => providers.resolveProvider('cloakbrowser,patchright')).toThrow(/removed/);
+  expect(() => providers.resolveProvider('patchright,cloakbrowser')).toThrow(/removed/);
 
   expect(providers.hasExplicitBrowserConfig(['open', '--browser=firefox'], {})).toBe(true);
   expect(providers.hasExplicitBrowserConfig(['open', '--config', 'cli.json'], {})).toBe(true);
@@ -247,12 +453,27 @@ test('browser provider selection respects explicit config', async ({}) => {
   expect(providers.hasExplicitBrowserConfig(['open'], { PLAYWRIGHT_MCP_BROWSER: 'firefox' })).toBe(false);
   expect(providers.hasExplicitBrowserConfig(['open'], { PLAYWRIGHT_MCP_EXECUTABLE_PATH: '/x/chrome' })).toBe(false);
   expect(providers.hasExplicitBrowserConfig(['open'], {})).toBe(false);
+
+  // Headless launch overrides default CLI flags (`--headless`, `--hide-scrollbars`,
+  // `--mute-audio`) with `--headless=new` on a full channel; `--headed` must not
+  // inject headless CLI overrides.
+  const headlessLaunch = providers.patchrightLaunchConfig({ headed: false }, {});
+  expect(headlessLaunch.launchOptions.channel).toMatch(/^chrome(?:-for-testing)?$/);
+  expect(headlessLaunch.launchOptions.args).toContain('--headless=new');
+  expect(headlessLaunch.launchOptions.ignoreDefaultArgs).toEqual(expect.arrayContaining(['--headless', '--hide-scrollbars', '--mute-audio']));
+  expect(headlessLaunch.userAgent).toContain('Chrome/');
+  expect(headlessLaunch.userAgent).not.toContain('Headless');
+
+  const headedLaunch = providers.patchrightLaunchConfig({ headed: true }, {});
+  expect(headedLaunch.launchOptions.channel).toMatch(/^chrome(?:-for-testing)?$/);
+  expect(headedLaunch.launchOptions.args).toBeUndefined();
+  expect(headedLaunch.launchOptions.ignoreDefaultArgs).toBeUndefined();
 });
 
 test('recovers provider identity from browser config when metadata is missing', async ({}) => {
   const { inferProviderDetails } = require('../cliEnhancements');
-  // Chrome for Testing launches no longer indicate any stealth provider;
-  // provenance requires a cloakbrowser fingerprint/binary signature.
+  // Bare channels alone must never claim stealth provenance (issue #28);
+  // recovery requires our Patchright headless CLI override signature.
   expect(inferProviderDetails({
     browser: {
       browserName: 'chromium',
@@ -264,14 +485,21 @@ test('recovers provider identity from browser config when metadata is missing', 
     browser: { browserName: 'chromium', launchOptions: { channel: 'chrome-for-testing' } },
   })).toBeUndefined();
   expect(inferProviderDetails({
-    browser: { browserName: 'chromium', launchOptions: { executablePath: '/cache/.cloakbrowser/chrome' } },
-  })).toEqual({ name: 'cloakbrowser', version: cloakBrowserVersion });
-  expect(inferProviderDetails({
-    browser: { browserName: 'chromium', launchOptions: { args: ['--fingerprint={"seed":42}'] } },
-  })).toEqual({ name: 'cloakbrowser', version: cloakBrowserVersion });
-  expect(inferProviderDetails({
     browser: { browserName: 'chromium', launchOptions: { channel: 'chrome' } },
   })).toBeUndefined();
+  expect(inferProviderDetails({
+    browser: { browserName: 'chromium', launchOptions: { executablePath: '/cache/.cloakbrowser/chrome' } },
+  })).toBeUndefined();
+  expect(inferProviderDetails({
+    browser: {
+      browserName: 'chromium',
+      launchOptions: {
+        channel: 'chrome-for-testing',
+        args: ['--headless=new'],
+        ignoreDefaultArgs: ['--headless', '--hide-scrollbars', '--mute-audio'],
+      },
+    },
+  })).toEqual({ name: 'patchright', version: patchrightVersion });
 });
 
 test('ambient upstream browser env does not silence stealth provider selection', async ({}) => {
@@ -293,15 +521,18 @@ test('ambient upstream browser env does not silence stealth provider selection',
     sessionModule: { Session },
   });
   expect(config.enabled).toBe(true);
-  expect(env.PLAYWRIGHT_CLI_ACTIVE_BROWSER_PROVIDER).toBe('cloakbrowser');
+  expect(env.PLAYWRIGHT_CLI_ACTIVE_BROWSER_PROVIDER).toBe('patchright');
   expect(env.PLAYWRIGHT_MCP_BROWSER).toBeUndefined();
   expect(env.PLAYWRIGHT_MCP_EXECUTABLE_PATH).toBeUndefined();
-  // The generated config must carry the stealth UA override, not the ambient one.
+  // The generated config must carry the stealth UA override and headless CLI
+  // overrides, not the ambient upstream Chromium settings.
   const configPath = env.PLAYWRIGHT_MCP_CONFIG;
   expect(configPath).toBeTruthy();
   const generated = JSON.parse(require('fs').readFileSync(configPath!, 'utf8'));
   expect(generated.browser.contextOptions.userAgent).toContain('Chrome/');
   expect(generated.browser.contextOptions.userAgent).not.toContain('Headless');
+  expect(generated.browser.launchOptions.args).toContain('--headless=new');
+  expect(generated.browser.launchOptions.ignoreDefaultArgs).toEqual(expect.arrayContaining(['--headless', '--hide-scrollbars', '--mute-audio']));
 });
 
 test('explicit --browser flag still skips provider selection', async ({}) => {
@@ -311,11 +542,11 @@ test('explicit --browser flag still skips provider selection', async ({}) => {
   expect(createProviderState('open', ['open'], {}).enabled).toBe(true);
 });
 
-test('missing mandatory CloakBrowser package does not claim a declared version', async ({}) => {
+test('missing mandatory Patchright package does not claim a declared version', async ({}) => {
   const { providerVersion } = require('../browserProviders');
-  expect(() => providerVersion('cloakbrowser', () => {
-    throw new Error('CloakBrowser is not installed');
-  })).toThrow('CloakBrowser is not installed');
+  expect(() => providerVersion('patchright', () => {
+    throw new Error('Patchright is not installed');
+  })).toThrow('Patchright is not installed');
 });
 
 test('package identity is stealth-web-cli with both bin entries', async ({}) => {
@@ -352,20 +583,20 @@ test('does not warn when installed skill only differs in line endings', async ({
   }));
 });
 
-test('a single CloakBrowser provider surfaces activation and launch failures', async ({}) => {
+test('a single Patchright provider surfaces activation and launch failures', async ({}) => {
   const { configureBrowserProvider } = require('../browserProviders');
 
   const activationEnv: NodeJS.ProcessEnv = {
-    PLAYWRIGHT_CLI_BROWSER_PROVIDER: 'cloakbrowser',
+    PLAYWRIGHT_CLI_BROWSER_PROVIDER: 'patchright',
   };
   await expect(configureBrowserProvider({
     command: 'open',
     env: activationEnv,
     sessionModule: { Session: class { static async startDaemon() {} } },
     activateProvider: async () => {
-      throw new Error('Cloak executable was not found');
+      throw new Error('Patchright executable was not found');
     },
-  })).rejects.toThrow('Cloak executable was not found');
+  })).rejects.toThrow('Patchright executable was not found');
 
   const launchEnv: NodeJS.ProcessEnv = {};
   class LaunchSession {
@@ -384,7 +615,7 @@ test('a single CloakBrowser provider surfaces activation and launch failures', a
 test('an explicit provider override replaces conflicting upstream browser environment', async ({}) => {
   const { configureBrowserProvider } = require('../browserProviders');
   const env: NodeJS.ProcessEnv = {
-    PLAYWRIGHT_CLI_BROWSER_PROVIDER: 'cloakbrowser',
+    PLAYWRIGHT_CLI_BROWSER_PROVIDER: 'patchright',
     PLAYWRIGHT_MCP_BROWSER: 'chromium',
     PLAYWRIGHT_MCP_EXECUTABLE_PATH: '/wrong/browser',
   };
@@ -401,16 +632,16 @@ test('an explicit provider override replaces conflicting upstream browser enviro
   });
   expect(env.PLAYWRIGHT_MCP_BROWSER).toBeUndefined();
   expect(env.PLAYWRIGHT_MCP_EXECUTABLE_PATH).toBeUndefined();
-  expect(env.PLAYWRIGHT_CLI_ACTIVE_BROWSER_PROVIDER).toBe('cloakbrowser');
+  expect(env.PLAYWRIGHT_CLI_ACTIVE_BROWSER_PROVIDER).toBe('patchright');
 });
 
-test('open fails when CloakBrowser is unavailable', async ({}) => {
-  const missingCloak = path.join(test.info().outputPath(), 'missing-cloak');
+test('open fails when Patchright browser is unavailable', async ({}) => {
+  const missingBrowser = path.join(test.info().outputPath(), 'missing-chrome');
   const opened = await runCliWithOptions({
     env: {
-      CLOAKBROWSER_BINARY_PATH: missingCloak,
+      PLAYWRIGHT_CLI_PATCHRIGHT_EXECUTABLE_PATH: missingBrowser,
     },
-  }, '-s=cloak-unavailable', 'open', 'data:text/html,<title>Unavailable</title>', '--json');
+  }, '-s=patchright-unavailable', 'open', 'data:text/html,<title>Unavailable</title>', '--json');
   expect(opened.exitCode).not.toBe(0);
   expect(JSON.parse(opened.output)).toEqual(expect.objectContaining({
     ok: false,
@@ -418,7 +649,7 @@ test('open fails when CloakBrowser is unavailable', async ({}) => {
   }));
 });
 
-test('a default-path .playwright/cli.config.json does not silently disable CloakBrowser (issue 37)', async ({}) => {
+test('a default-path .playwright/cli.config.json does not silently disable Patchright (issue 37)', async ({}) => {
   const cwd = test.info().outputPath();
   fs.mkdirSync(path.join(cwd, '.playwright'), { recursive: true });
   // The documented proxy setup lives at the default config path; before the
@@ -434,7 +665,7 @@ test('a default-path .playwright/cli.config.json does not silently disable Cloak
     expect(opened.exitCode, opened.error).toBe(0);
     expect(JSON.parse(opened.output)).toEqual(expect.objectContaining({
       ok: true,
-      provider: { name: 'cloakbrowser', version: cloakBrowserVersion },
+      provider: { name: 'patchright', version: patchrightVersion },
     }));
   } finally {
     await runCliWithOptions({ cwd }, '-s=default-config-proxy', 'close');
@@ -444,41 +675,40 @@ test('a default-path .playwright/cli.config.json does not silently disable Cloak
 test('reports active provider, re-evaluates it, and lists the provider name', async ({}) => {
   const firstOpen = await runCli('-s=provider-report', 'open', 'data:text/html,<title>First</title>');
   expect(firstOpen).toEqual(expect.objectContaining({
-    output: expect.stringContaining(`### Browser provider\n- name: cloakbrowser\n- version: ${cloakBrowserVersion}`),
+    output: expect.stringContaining(`### Browser provider\n- name: patchright\n- version: ${patchrightVersion}`),
     exitCode: 0,
   }));
 
   // With the sidecar present, list reports the provider name instead of the
   // generic browser channel.
   const list = await runCli('list');
-  expect(list.output).toContain('browser-type: cloakbrowser');
+  expect(list.output).toContain('browser-type: patchright');
   expect(list.output).not.toContain('browser-type: chrome-for-testing');
 
   const listJson = JSON.parse((await runCli('list', '--json')).output);
   expect(listJson.result.browsers).toEqual(expect.arrayContaining([
-    expect.objectContaining({ name: 'provider-report', browserType: 'cloakbrowser' }),
+    expect.objectContaining({ name: 'provider-report', browserType: 'patchright' }),
   ]));
 
   const sidecarJson = await runCli('-s=provider-report', 'eval', '() => document.title', '--json');
   expect(JSON.parse(sidecarJson.output)).toEqual(expect.objectContaining({
     ok: true,
-    provider: { name: 'cloakbrowser', version: cloakBrowserVersion },
+    provider: { name: 'patchright', version: patchrightVersion },
   }));
 
   const secondOpen = await runCli('-s=provider-report', 'open', 'data:text/html,<title>Second</title>');
   expect(secondOpen).toEqual(expect.objectContaining({
-    error: expect.stringContaining("restarting it to re-apply the CloakBrowser configuration"),
+    error: expect.stringContaining("restarting it to re-apply the Patchright configuration"),
     exitCode: 0,
   }));
 
   await runCli('-s=provider-report', 'close');
 });
 
-test('session without sidecar does not claim provider provenance from channel alone', async ({}) => {
-  // Upstream session files record only browserName+launchOptions, which look
-  // identical for an ambient upstream chromium launch. Channel
-  // chrome-for-testing alone must not claim stealth provider provenance
-  // (issue #28); only a cloakbrowser signature may.
+test('session without sidecar recovers provider provenance from headless CLI override signature', async ({}) => {
+  // Upstream session files record only browserName+launchOptions. Bare channel
+  // chrome-for-testing/chrome alone must not claim provenance (issue #28); our
+  // generated Patchright config embeds `--headless=new` + `ignoreDefaultArgs`.
   const opened = await runCli('-s=channel-only', 'open', 'data:text/html,<title>C</title>', '--json');
   expect(JSON.parse(opened.output).provider?.name).toBeTruthy();
 
@@ -492,9 +722,7 @@ test('session without sidecar does not claim provider provenance from channel al
   const evalJson = await runCli('-s=channel-only', 'eval', '() => document.title', '--json');
   const payload = JSON.parse(evalJson.output);
   expect(payload.ok).toBe(true);
-  // No sidecar, but the generated CloakBrowser config embeds its binary path /
-  // fingerprint args, so provenance is recovered from that evidence.
-  expect(payload.provider).toEqual({ name: 'cloakbrowser', version: cloakBrowserVersion });
+  expect(payload.provider).toEqual({ name: 'patchright', version: patchrightVersion });
 
   await runCli('-s=channel-only', 'close');
 });
@@ -506,7 +734,7 @@ test('emits stable structured output with page metadata and provider details', a
     ok: true,
     title: 'Structured',
     console: [],
-    provider: { name: 'cloakbrowser', version: cloakBrowserVersion },
+    provider: { name: 'patchright', version: patchrightVersion },
     session: 'json-output',
   }));
   expect(openJson.url).toContain('data:text/html');
@@ -518,7 +746,7 @@ test('emits stable structured output with page metadata and provider details', a
     title: 'Structured',
     result: { answer: 42, text: 'Hello' },
     console: [],
-    provider: { name: 'cloakbrowser', version: cloakBrowserVersion },
+    provider: { name: 'patchright', version: patchrightVersion },
     challenge: { type: 'none', blocked: false },
     bodyLength: 5,
     emptyBody: false,
@@ -548,7 +776,7 @@ test('writes complete eval results with --output', async ({}) => {
   expect(JSON.parse(evaluated.output)).toEqual(expect.objectContaining({
     ok: true,
     result: `- [Evaluation result](${outputFile})`,
-    provider: { name: 'cloakbrowser', version: cloakBrowserVersion },
+    provider: { name: 'patchright', version: patchrightVersion },
   }));
   expect(fs.readFileSync(outputFile, 'utf8')).toBe(expected);
 
@@ -773,7 +1001,7 @@ test('goto detects captcha widgets in the DOM (turnstile/recaptcha/hcaptcha)', a
 });
 
 test('scrape renders JS content, crawls with ok, redacts challenges, and extracts', async ({}) => {
-  // Each scrape spawns a CloakBrowser instance; Windows CI is slow enough that
+  // Each scrape spawns a Patchright instance; Windows CI is slow enough that
   // the default 30s budget is too tight for the full sequence.
   test.setTimeout(120_000);
   const server = http.createServer((req, res) => {
@@ -1401,13 +1629,13 @@ test('structured success payload always has a provider field', async ({}) => {
     provider: null,
   });
 
-  expect(successPayload(undefined, 'done', [], { name: 'cloakbrowser', version: cloakBrowserVersion })).toEqual({
+  expect(successPayload(undefined, 'done', [], { name: 'patchright', version: patchrightVersion })).toEqual({
     ok: true,
     url: null,
     title: null,
     result: 'done',
     console: [],
-    provider: { name: 'cloakbrowser', version: cloakBrowserVersion },
+    provider: { name: 'patchright', version: patchrightVersion },
   });
 });
 
@@ -1877,48 +2105,96 @@ test('published package includes the scrape runtime', async () => {
   ]));
 });
 
-test('runtime dependency graph contains standard Playwright and no Patchright', async () => {
+test('runtime dependency graph contains Patchright and no CloakBrowser', async () => {
   const pkg = require('../package.json');
   const lock = JSON.parse(fs.readFileSync(path.join(__dirname, '../package-lock.json'), 'utf8'));
-  expect(pkg.dependencies['playwright-core']).toBe(pkg.dependencies.playwright);
-  expect(pkg.dependencies).not.toHaveProperty('patchright-core');
-  expect(Object.keys(lock.packages).some(name => /(?:^|\/)patchright(?:-core)?$/.test(name))).toBe(false);
+  expect(pkg.dependencies['patchright-core']).toBe(pkg.dependencies.playwright);
+  expect(pkg.dependencies).not.toHaveProperty('cloakbrowser');
+  expect(Object.keys(lock.packages).some(name => /(?:^|\/)cloakbrowser$/.test(name))).toBe(false);
+  expect(lock.packages).toHaveProperty('node_modules/patchright-core');
 });
 
-test('standard Playwright controls CloakBrowser without loading Patchright', async () => {
-  const hook = test.info().outputPath('reject-patchright.cjs');
-  fs.writeFileSync(hook, `
-    const Module = require('module');
-    const originalLoad = Module._load;
-    Module._load = function(id, ...args) {
-      if (/patchright/.test(id)) throw new Error('Patchright must not load');
-      return originalLoad.call(this, id, ...args);
-    };
-  `);
-  const options = { env: { NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require=${JSON.stringify(hook)}` } };
+test('headless Patchright overrides default CLI flags without HeadlessChrome or Client Hints leaks', async () => {
+  let reqHeaders: http.IncomingHttpHeaders = {};
   const server = http.createServer((req, res) => {
-    res.setHeader('content-type', 'text/html');
-    res.end(req.url === '/frame' ? '<button onclick="parent.document.querySelector(\'h1\').textContent=\'Clicked\'">Click me</button>' : '<html><body><h1>Ready</h1><iframe src="/frame"></iframe></body></html>');
+    if (req.url === '/worker.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript' });
+      res.end('postMessage({ ua: navigator.userAgent, brands: navigator.userAgentData ? navigator.userAgentData.brands : [] });');
+      return;
+    }
+    if (req.url === '/frame') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<button onclick="parent.document.querySelector(\'h1\').textContent=\'Clicked\'">Click me</button>');
+      return;
+    }
+    reqHeaders = req.headers;
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><body style="height:2000px"><h1>Ready</h1><iframe src="/frame"></iframe></body></html>');
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Expected TCP address');
   const url = `http://127.0.0.1:${address.port}/`;
   try {
-    const opened = await runCliWithOptions(options, '-s=standard-runtime', 'open', url, '--json');
+    const opened = await runCli('-s=patchright-headless', 'open', url, '--json');
     expect(opened.exitCode, opened.output || opened.error).toBe(0);
-    expect(JSON.parse(opened.output).provider.name).toBe('cloakbrowser');
-    const result = await runCliWithOptions(options, '-s=standard-runtime', 'run-code', `async page => {
-      await page.addInitScript(() => { window.runtimeInit = 'installed'; });
+    expect(JSON.parse(opened.output).provider).toEqual({ name: 'patchright', version: patchrightVersion });
+    expect(String(reqHeaders['user-agent'] ?? '')).toContain('Chrome/');
+    expect(String(reqHeaders['user-agent'] ?? '')).not.toContain('HeadlessChrome');
+    expect(String(reqHeaders['sec-ch-ua'] ?? '')).not.toContain('HeadlessChrome');
+
+    const result = await runCli('-s=patchright-headless', 'run-code', `async page => {
+      await page.addInitScript(() => {
+        document.addEventListener('DOMContentLoaded', () => {
+          document.documentElement.dataset.runtimeInit = 'installed';
+        });
+      });
       await page.goto(${JSON.stringify(url)});
       await page.frameLocator('iframe').getByRole('button').click();
-      return await page.evaluate(() => ({ init: window.runtimeInit, text: document.querySelector('h1').textContent, webdriver: navigator.webdriver, ua: navigator.userAgent }));
+      return await page.evaluate(async () => {
+        const worker = await new Promise(resolve => {
+          const w = new Worker('/worker.js');
+          w.onmessage = e => { w.terminate(); resolve(e.data); };
+        });
+        const high = navigator.userAgentData ? await navigator.userAgentData.getHighEntropyValues(['fullVersionList']) : null;
+        return {
+          init: document.documentElement.dataset.runtimeInit,
+          text: document.querySelector('h1').textContent,
+          webdriver: navigator.webdriver,
+          ua: navigator.userAgent,
+          workerUa: worker.ua,
+          brands: navigator.userAgentData ? navigator.userAgentData.brands.map(b => b.brand) : [],
+          workerBrands: worker.brands.map(b => b.brand),
+          fullVersionCount: high?.fullVersionList?.length ?? 0,
+          plugins: navigator.plugins.length,
+          scrollbarWidth: window.innerWidth - document.documentElement.clientWidth,
+          hover: matchMedia('(hover: hover)').matches,
+          pointer: matchMedia('(pointer: fine)').matches,
+          hasChrome: typeof window.chrome,
+        };
+      });
     }`, '--json');
-    expect(result.exitCode, result.output).toBe(0);
-    expect(JSON.parse(result.output).result).toMatchObject({ init: 'installed', text: 'Clicked', webdriver: false });
-    expect(JSON.parse(result.output).result.ua).not.toContain('HeadlessChrome');
+    expect(result.exitCode, result.output || result.error).toBe(0);
+    const probe = JSON.parse(result.output).result;
+    expect(probe).toMatchObject({
+      init: 'installed',
+      text: 'Clicked',
+      webdriver: false,
+      hover: true,
+      pointer: true,
+      hasChrome: 'object',
+    });
+    expect(probe.ua).not.toContain('HeadlessChrome');
+    expect(probe.workerUa).not.toContain('HeadlessChrome');
+    expect(probe.brands).not.toContain('HeadlessChrome');
+    expect(probe.workerBrands).not.toContain('HeadlessChrome');
+    expect(probe.fullVersionCount).toBeGreaterThan(0);
+    expect(probe.plugins).toBeGreaterThan(0);
+    // macOS overlay scrollbars can report 0px even when scrollbars are enabled.
+    if (process.platform !== 'darwin')
+      expect(probe.scrollbarWidth).toBeGreaterThan(0);
   } finally {
-    await runCliWithOptions(options, '-s=standard-runtime', 'close');
+    await runCli('-s=patchright-headless', 'close');
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
@@ -1931,10 +2207,10 @@ test('removed provider metadata and fallback state cannot claim active provenanc
     const relative = fs.readdirSync(daemonRoot, { recursive: true }).map(String).find(file => file.endsWith('removed-metadata.provider.json'));
     expect(relative).toBeTruthy();
     const metadata = path.join(daemonRoot, relative!);
-    fs.writeFileSync(metadata, JSON.stringify({ provider: 'patchright', version: 'old', fallback: { requested: 'camoufox', active: 'patchright', reason: 'legacy' } }));
+    fs.writeFileSync(metadata, JSON.stringify({ provider: 'cloakbrowser', version: 'old', fallback: { requested: 'camoufox', active: 'cloakbrowser', reason: 'legacy' } }));
     const result = await runCli('-s=removed-metadata', 'eval', '() => document.title', '--json');
     const payload = JSON.parse(result.output);
-    expect(payload.provider.name).toBe('cloakbrowser');
+    expect(payload.provider.name).toBe('patchright');
     expect(payload).not.toHaveProperty('fallback');
   } finally {
     await runCli('-s=removed-metadata', 'close');

@@ -18,8 +18,7 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: './tests',
-  // CloakBrowser's free binary allows a single concurrent session, so provider
-  // spawns must be serialized.
+  // Serialize provider daemon launches to avoid contention across tests.
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   workers: 1,

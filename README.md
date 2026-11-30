@@ -1,6 +1,18 @@
 # stealth-web-cli
 
-Stealth Browser CLI with SKILLS
+Browser automation through Patchright, with a patched Playwright CLI runtime,
+Crawlee scraping, and Wreq/HTTPCloak HTTP fetching. Use it directly from the terminal
+or install its skills for a coding agent.
+
+[npm package](https://www.npmjs.com/package/stealth-web-cli) ·
+[GitHub releases](https://github.com/Sekinal/stealth-web-cli/releases) ·
+[Issue tracker](https://github.com/Sekinal/stealth-web-cli/issues)
+
+Patchright is the sole browser provider; `stealth-web-cli`
+and `playwright-cli` are two command names for the same package.
+
+See the [open P1 reliability and security issues](https://github.com/Sekinal/stealth-web-cli/issues?q=is%3Aissue%20is%3Aopen%20label%3AP1)
+for known limitations in this release.
 
 ### Stealth Browser CLI vs Playwright MCP
 
@@ -13,18 +25,35 @@ This package provides CLI interface into Playwright. If you are using **coding a
 ### Key Features
 
 - **Token-efficient**. Does not force page data into LLM.
+- **Patchright automation**. Navigate, inspect pages, interact with elements, and reuse named browser sessions.
+- **Rendered scraping**. Crawl links and extract content with CSS selectors or schemas into JSON, text, Markdown, or CSV.
+- **HTTP engines**. Fetch through Wreq or HTTPCloak without opening a browser, or explicitly use a Patchright session.
+- **Agent skills**. Install command and workflow references into your project.
 
 ### Requirements
-- Node.js 20 or newer
-- Claude Code, GitHub Copilot, or any other coding agent.
 
-## Getting Started
+- Node.js 20 or newer
+- A coding agent is optional; the CLI also works directly in a terminal.
 
 ## Installation
 
 ```bash
 npm install -g stealth-web-cli
+stealth-web-cli --version
 stealth-web-cli --help
+```
+
+To install v0.1.23 explicitly:
+
+```bash
+npm install -g stealth-web-cli@0.1.23
+```
+
+Open a browser session and close it when finished:
+
+```bash
+stealth-web-cli -s=quickstart open https://example.com --json
+stealth-web-cli -s=quickstart close
 ```
 
 ### Installing skills
@@ -262,8 +291,8 @@ stealth-web-cli fetch <url> [opts]       # raw body on stdout, composes with jq
 `fetch` runs through fingerprint-matched plain-HTTP engines — `node-wreq` (TLS JA3/JA4 + HTTP2, the
 [wreq](https://wreq.org) successor to rquest) and `httpcloak` (managed Chrome/Edge/Firefox presets) —
 so no browser session is needed for static targets. The default `wreq` engine escalates to the
-CloakBrowser session automatically when a challenge is detected; challenge-heavy or JS-rendered pages
-therefore require an open session (`open`). `--engine=browser` rides CloakBrowser's own network
+Patchright session automatically when a challenge is detected; challenge-heavy or JS-rendered pages
+therefore require an open session (`open`). `--engine=browser` rides Patchright's own network
 stack. `eval` and `tab-*` stay browser-only.
 
 ### Scraping
@@ -282,7 +311,7 @@ stealth-web-cli scrape <url> [opts]     # render a page (or crawl) and emit stru
   --timeout=<seconds> / --retry=<N>       per-page timeout and retries (default 60 / 3)
 ```
 
-`scrape` renders pages through the CloakBrowser provider via [Crawlee](https://crawlee.dev), giving
+`scrape` renders pages through the Patchright provider via [Crawlee](https://crawlee.dev), giving
 retry-aware, rate-limited crawling with request deduplication. Each result reports `attempts` and
 `retried`; challenge pages (403/429 or Cloudflare/reCAPTCHA markers) are retried (and auto-solved via
 `CAPSOLVER_API_KEY` when present), then surfaced as `challenge` with content redacted and a nonzero
@@ -328,9 +357,11 @@ stealth-web-cli close                    # close the browser
 stealth-web-cli delete-data              # delete user data for default session
 ```
 
-The CLI uses standard Playwright to control CloakBrowser; no Patchright runtime is used.
-CloakBrowser is the sole browser provider; it is selected by default (set
-`PLAYWRIGHT_CLI_BROWSER_PROVIDER=cloakbrowser`, or omit it, for the same result). The `patchright`
+The CLI runs on `patchright-core` with Patchright as the sole browser provider (set
+`PLAYWRIGHT_CLI_BROWSER_PROVIDER=patchright`, or omit it, for the same result). In headless mode,
+it launches full Chrome (`chrome` when installed, otherwise `chrome-for-testing`) instead of
+`chromium-headless-shell`, overrides default headless CLI flags (`--headless`, `--hide-scrollbars`,
+`--mute-audio`) with `--headless=new`, and sets a non-Headless `User-Agent`. The `cloakbrowser`
 and `camoufox` providers were removed and are rejected with a clear error. Explicit invocation-level
 `--browser`, `--config`, and `PLAYWRIGHT_MCP_CONFIG` settings are respected and skip the automatic
 provider selection. Ambient upstream environment variables such as `PLAYWRIGHT_MCP_BROWSER` do not
@@ -340,10 +371,10 @@ silently launch a stock headless Chromium whose user agent leaks `HeadlessChrome
 Every `open` reports the selected provider and installed provider version. Opening an already-running
 session restarts it and re-evaluates the configured provider; `list` reports the provider name
 instead of the generic browser channel. When a session's provider sidecar is missing, the name is
-recovered only when the session file still carries a CloakBrowser stealth marker (`--fingerprint`
-argument or its binary path); otherwise the generic channel is reported. An explicit
-`PLAYWRIGHT_CLI_BROWSER_PROVIDER` takes precedence over conflicting upstream browser environment
-variables.
+recovered only when the session file still carries Patchright's headless CLI override markers
+(`--headless=new` in `args` and `--headless` in `ignoreDefaultArgs`); otherwise the generic channel
+is reported. An explicit `PLAYWRIGHT_CLI_BROWSER_PROVIDER` takes precedence over conflicting upstream
+browser environment variables.
 
 ### Structured output
 
@@ -354,7 +385,7 @@ sessions and is `null` when provider selection was bypassed. Failures use the sa
 
 ```json
 {
-  "provider": { "name": "cloakbrowser", "version": "0.5.3" }
+  "provider": { "name": "patchright", "version": "1.61.1" }
 }
 ```
 
@@ -442,17 +473,14 @@ stealth-web-cli kill-all                 # forcefully kill all browser processes
 
 ### Local installation
 
-If global `stealth-web-cli` command is not available, try a local version via `npx stealth-web-cli`:
+To keep the CLI as a project dependency:
 
 ```bash
-npx --no-install stealth-web-cli --version
+npm install --save-dev stealth-web-cli
+npx stealth-web-cli --help
 ```
 
-When local version is available, use `npx stealth-web-cli` in all commands. Otherwise, install `stealth-web-cli` as a global command:
-
-```bash
-npm install -g stealth-web-cli
-```
+Use `npx stealth-web-cli` in place of `stealth-web-cli` for the commands in this guide.
 
 ## Configuration file
 
@@ -646,6 +674,35 @@ Stealth Browser CLI will load config from `.playwright/cli.config.json` by defau
 | `PLAYWRIGHT_MCP_USER_DATA_DIR` path to the user data directory. If not specified, a temporary directory will be created. |
 | `PLAYWRIGHT_MCP_VIEWPORT_SIZE` specify browser viewport size in pixels, for example "1280x720" |
 </details>
+
+## Publishing releases (maintainers)
+
+The first npm publication is complete. Subsequent versions publish through
+[GitHub Actions](https://github.com/Sekinal/stealth-web-cli/actions/workflows/publish.yml)
+using npm trusted publishing with OIDC. The workflow uses Node.js 24 and does not
+need an npm token stored in GitHub secrets.
+
+The trusted publisher is configured for repository `Sekinal/stealth-web-cli`,
+workflow filename `publish.yml`, with no GitHub environment restriction and direct
+publishing enabled. See [npm's trusted publishing documentation](https://docs.npmjs.com/trusted-publishers/)
+when changing this configuration.
+
+To prepare a new version:
+
+```bash
+npm version patch --no-git-tag-version
+npm run lint
+npm run typecheck
+npm test
+```
+
+Commit and merge the version changes in `package.json` and `package-lock.json`,
+then publish a GitHub release whose tag points to the reviewed commit. Publishing
+the release triggers the **Publish** workflow. Maintainers can also select **Run
+workflow** in Actions, using the intended release tag or branch.
+
+The workflow skips versions already present on npm. To publish changed package
+contents, increment the version; an existing npm version cannot be overwritten.
 
 ## Specific tasks
 

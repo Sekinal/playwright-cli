@@ -7,7 +7,7 @@
 // @ts-check
 
 /**
- * Adaptable scraping built on Crawlee, rendered through the CloakBrowser
+ * Adaptable scraping built on Crawlee, rendered through the Patchright
  * stealth provider. Complements the single-URL `goto`/`fetch` commands with
  * retry-aware, rate-limited crawling and structured extraction.
  *
@@ -385,17 +385,19 @@ function proxyForEnv(env) {
 }
 
 /**
- * Build the CloakBrowser launch config for the crawler, carrying the stealth
- * invariants: non-Headless UA, DNS override flags and proxy details.
+ * Build the Patchright launch config for the crawler, carrying the stealth
+ * invariants: full Chrome/CfT `--headless=new` CLI override, non-Headless UA,
+ * DNS override flags, and proxy details.
  *
  * @param {ReturnType<typeof parseScrapeArgs>} plan
  */
 async function buildLaunchConfig(plan) {
-  const cloakbrowser = await import('cloakbrowser');
-  const launchOptions = await cloakbrowser.buildLaunchOptions();
+  const { patchrightLaunchConfig } = require('./browserProviders');
+  const { launchOptions, userAgent } = patchrightLaunchConfig({
+    headed: false,
+    hostResolverRules: plan.hostResolverRules,
+  });
   launchOptions.headless = true;
-  const dnsArgs = plan.hostResolverRules ? [`--host-resolver-rules=${plan.hostResolverRules}`] : [];
-  if (dnsArgs.length) launchOptions.args = [...(launchOptions.args ?? []), ...dnsArgs];
   const proxy = proxyForEnv(process.env);
   if (proxy) launchOptions.proxy = proxy;
   // Crawlee injects a local forwarding proxy even without a configured proxy.
@@ -403,9 +405,7 @@ async function buildLaunchConfig(plan) {
   // alive. Direct crawls do not need that forwarding layer.
   if (!launchOptions.proxy)
     launchOptions.args = [...(launchOptions.args ?? []), '--no-proxy-server'];
-  const { chromeUserAgent } = require('./browserProviders');
-  const majorVersion = cloakbrowser.CHROMIUM_VERSION.split('.')[0];
-  return { launchOptions, userAgent: chromeUserAgent(majorVersion) };
+  return { launchOptions, userAgent };
 }
 
 /**
@@ -431,6 +431,7 @@ async function buildScrapeCrawler(plan, state, launchConfig, schema) {
     } catch {}
   });
   const { PlaywrightCrawler, EnqueueStrategy } = require('crawlee');
+  const patchright = require('patchright-core');
   const crawler = new PlaywrightCrawler({
     maxConcurrency: plan.concurrency,
     maxRequestsPerCrawl: plan.maxRequests,
@@ -445,6 +446,7 @@ async function buildScrapeCrawler(plan, state, launchConfig, schema) {
     // of Crawlee failing them outright, so types and redaction stay ours.
     sessionPoolOptions: { blockedStatusCodes: [] },
     launchContext: {
+      launcher: /** @type {any} */ (patchright.chromium),
       launchOptions: launchConfig.launchOptions,
       userAgent: launchConfig.userAgent,
     },

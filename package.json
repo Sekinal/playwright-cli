@@ -1,7 +1,7 @@
 {
   "name": "stealth-web-cli",
   "version": "0.1.23",
-  "description": "Stealth web automation CLI on CloakBrowser, with Crawlee scraping and wreq/httpcloak fingerprint-matched HTTP fetch engines",
+  "description": "Stealth web automation CLI on Patchright, with Crawlee scraping and wreq/httpcloak fingerprint-matched HTTP fetch engines",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Sekinal/stealth-web-cli.git"
@@ -31,10 +31,10 @@
     "typescript-eslint": "^8.68.0"
   },
   "dependencies": {
-    "cloakbrowser": "0.5.3",
     "crawlee": "^3.18.1",
     "httpcloak": "^1.6.11",
     "node-wreq": "^3.2.0",
+    "patchright-core": "1.61.1",
     "playwright": "1.61.1",
     "playwright-core": "1.61.1"
   },

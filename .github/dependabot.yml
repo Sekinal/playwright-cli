@@ -13,11 +13,9 @@ updates:
       playwright-runtime:
         patterns:
           - "@playwright/test"
+          - "patchright-core"
           - "playwright"
           - "playwright-core"
-      browser-providers:
-        patterns:
-          - "cloakbrowser"
       fetch-and-scrape:
         patterns:
           - "crawlee"

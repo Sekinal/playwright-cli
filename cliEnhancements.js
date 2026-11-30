@@ -202,7 +202,7 @@ function patchSession(Session, options) {
         reportedReevaluation = true;
         const metadata = readProviderMetadata(this._sessionFile?.daemonDir, this.name);
         const active = metadata?.provider ? ` currently using '${metadata.provider}'` : '';
-        options.stderr.write(`[playwright-cli] Session '${this.name}' is already running${active}; restarting it to re-apply the CloakBrowser configuration.\n`);
+        options.stderr.write(`[playwright-cli] Session '${this.name}' is already running${active}; restarting it to re-apply the Patchright configuration.\n`);
       }
       return await originalStop.apply(this, arguments);
     };
@@ -580,7 +580,7 @@ function prepareCommandArgs(args) {
   for (let i = 0; i < ${maxAttempts}; i++) {
     attempts = i + 1;
     try {
-      // In-page fetch: the request rides CloakBrowser's own network stack
+      // In-page fetch: the request rides Patchright's own network stack
       // (BoringSSL + Chrome h2), not the Node-side APIRequestContext.
       response = await page.evaluate(async ({ url, method, data, headers, timeoutMs }) => {
         const res = await fetch(url, {
@@ -1632,20 +1632,21 @@ function providerDetailsForSession(session, env) {
  * Recovers provider identity for sessions created before sidecar metadata was
  * written, or when a sidecar was lost.
  *
- * CloakBrowser is the sole provider, so claims are conservative and
- * evidence-based: only a CloakBrowser binary path or `--fingerprint` launch
- * arg proves provenance. An ambient upstream chromium config (issue #28)
- * carries neither, so it reports no provider.
+ * Patchright is the sole provider, so claims are conservative and
+ * evidence-based: only our Patchright headless CLI override signature
+ * (`--headless=new` in `args` plus `--headless` in `ignoreDefaultArgs`) proves
+ * provenance without a sidecar. A bare Chrome or Chrome for Testing channel
+ * (issue #28) carries neither, so it reports no provider.
  *
  * @param {any} config
  */
 function inferProviderDetails(config) {
   const browser = config?.browser;
   const launchOptions = browser?.launchOptions ?? {};
-  const executablePath = typeof launchOptions.executablePath === 'string' ? launchOptions.executablePath.toLowerCase() : '';
   const args = /** @type {unknown[]} */ (Array.isArray(launchOptions.args) ? launchOptions.args : []);
-  if (executablePath.includes('cloakbrowser') || args.some(arg => typeof arg === 'string' && arg.startsWith('--fingerprint=')))
-    return { name: 'cloakbrowser', version: providerVersion('cloakbrowser') };
+  const ignoreDefaultArgs = /** @type {unknown[]} */ (Array.isArray(launchOptions.ignoreDefaultArgs) ? launchOptions.ignoreDefaultArgs : []);
+  if (args.includes('--headless=new') && ignoreDefaultArgs.includes('--headless'))
+    return { name: 'patchright', version: providerVersion('patchright') };
   return undefined;
 }
 
@@ -1665,7 +1666,7 @@ function readProviderMetadata(daemonDir, sessionName) {
     return undefined;
   try {
     const value = JSON.parse(fs.readFileSync(providerMetadataPath(daemonDir, sessionName), 'utf8'));
-    if (value.provider === 'cloakbrowser' && typeof value.version === 'string') {
+    if (value.provider === 'patchright' && typeof value.version === 'string') {
       return {
         provider: value.provider,
         version: value.version,

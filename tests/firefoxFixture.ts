@@ -4,8 +4,58 @@ import os from 'os';
 import http from 'http';
 import { spawn } from 'child_process';
 
+/** Drop only synthetic readyState responses; pass the real BiDi protocol through. */
+export async function stalledReadinessProxy(endpoint: string, options: { stallReadiness?: boolean, stallSubscription?: boolean, rejectDownloadConfiguration?: boolean, downloadEnd?: 'missing-path' | 'canceled' } = {}) {
+  const { ws, wsServer } = require('playwright-core/lib/utilsBundle');
+  type Socket = { on(event: string, listener: (data: Buffer) => void): void; send(data: Buffer | string): void; terminate(): void };
+  const sockets = new Set<Socket>();
+  const server = new wsServer({ host: '127.0.0.1', port: 0 });
+  let stalled = 0;
+  let activations = 0;
+  let sessionEnds = 0;
+  let downloadConfigurations = 0;
+  server.on('connection', (client: Socket) => {
+    const upstream: Socket = new ws(endpoint);
+    sockets.add(client); sockets.add(upstream);
+    const blocked = new Set<number>(), queued: Buffer[] = [];
+    let ready = false;
+    upstream.on('open', () => { ready = true; for (const data of queued) upstream.send(data.toString()); });
+    client.on('message', data => {
+      const message = JSON.parse(data.toString());
+      if (message.method === 'browsingContext.activate') activations++;
+      if (message.method === 'session.end') sessionEnds++;
+      if (message.method === 'browser.setDownloadBehavior') {
+        downloadConfigurations++;
+        if (options.rejectDownloadConfiguration) {
+          client.send(JSON.stringify({ id: message.id, type: 'error', error: 'unknown error', message: "TypeError: can't access property originAttributes, bc is null" }));
+          return;
+        }
+      }
+      if (options.stallSubscription && message.method === 'session.subscribe') { stalled++; return; }
+      if (options.stallReadiness !== false && message.method === 'script.evaluate' && message.params.expression === 'document.readyState') { blocked.add(message.id); stalled++; }
+      if (ready) upstream.send(data.toString()); else queued.push(data);
+    });
+    upstream.on('message', data => {
+      const message = JSON.parse(data.toString());
+      if (blocked.has(message.id)) return;
+      if (message.method === 'browsingContext.downloadEnd' && options.downloadEnd) {
+        delete message.params.filepath;
+        if (options.downloadEnd === 'canceled') message.params.status = 'canceled';
+        client.send(JSON.stringify(message));
+      } else client.send(data.toString());
+    });
+    client.on('close', () => upstream.terminate());
+    upstream.on('error', () => client.terminate());
+  });
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  return {
+    endpoint: `ws://127.0.0.1:${server.address().port}/session`, stalled: () => stalled, activations: () => activations, sessionEnds: () => sessionEnds, downloadConfigurations: () => downloadConfigurations,
+    stop: async () => { for (const socket of sockets) socket.terminate(); await new Promise<void>(resolve => server.close(resolve)); },
+  };
+}
+
 /** Launch only a disposable stock Firefox; hide the user's browser directories. */
-export async function firefoxFixture(root: string) {
+export async function firefoxFixture(root: string, options: { headed?: boolean } = {}) {
   fs.mkdirSync(path.join(root, 'profile'), { recursive: true });
   const defaultDownloads = path.join(root, 'default-downloads');
   fs.mkdirSync(defaultDownloads, { recursive: true });
@@ -30,9 +80,12 @@ export async function firefoxFixture(root: string) {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Fixture address unavailable');
   const url = `http://127.0.0.1:${address.port}/`;
-  const child = spawn('bwrap', ['--die-with-parent', '--ro-bind', '/', '/', '--bind', path.dirname(root), path.dirname(root), '--bind', '/tmp', '/tmp', '--proc', '/proc', '--dev-bind', '/dev', '/dev', '--tmpfs', path.join(os.homedir(), '.cache'), '--tmpfs', path.join(os.homedir(), '.config'), '--tmpfs', path.join(os.homedir(), '.mozilla'), '/usr/bin/firefox', '--headless', '--no-remote', '--remote-debugging-port=0', '--profile', path.join(root, 'profile'), url], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const command = ['bwrap', '--die-with-parent', '--ro-bind', '/', '/', '--bind', path.dirname(root), path.dirname(root), '--bind', '/tmp', '/tmp', '--proc', '/proc', '--dev-bind', '/dev', '/dev', '--tmpfs', path.join(os.homedir(), '.cache'), '--tmpfs', path.join(os.homedir(), '.config'), '--tmpfs', path.join(os.homedir(), '.mozilla'), '/usr/bin/firefox', ...(options.headed ? [] : ['--headless']), '--no-remote', '--remote-debugging-port=0', '--profile', path.join(root, 'profile'), url];
+  if (options.headed) command.unshift('xvfb-run', '-a');
+  const child = spawn(command[0], command.slice(1), { detached: !!options.headed, env: { ...process.env, ...(options.headed ? { MOZ_ENABLE_WAYLAND: '0', GDK_BACKEND: 'x11' } : {}) }, stdio: ['ignore', 'pipe', 'pipe'] });
   const stop = async () => {
-    child.kill('SIGTERM');
+    if (options.headed && child.pid && child.exitCode === null) process.kill(-child.pid, 'SIGTERM');
+    else child.kill('SIGTERM');
     if (child.exitCode === null) await new Promise<void>(resolve => child.once('exit', () => resolve()));
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));

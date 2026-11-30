@@ -7,12 +7,17 @@ to discover from the code alone.
 ## Project overview
 
 `stealth-web-cli` (package name `stealth-web-cli`, binary `stealth-web-cli`,
-`playwright-cli` alias) is a stealth web-automation CLI layered on top of a
-standard Playwright ("playwright-core", used as the CLI/session runtime):
+`playwright-cli` alias) is a stealth web-automation CLI layered on top of
+Patchright (`patchright-core`, used as both the CLI/session runtime and the
+stealth Chromium driver):
 
-- **cloakbrowser** — the only browser provider. Fingerprint-randomizing Chromium
-  build. The removed `patchright` and `camoufox` providers are rejected with a
-  clear "was removed" error.
+- **patchright** — the only browser provider. Runs full Chrome (`channel: 'chrome'`
+  when installed, otherwise `channel: 'chrome-for-testing'`) instead of
+  `chromium-headless-shell`, overrides default headless CLI flags
+  (`--headless`, `--hide-scrollbars`, `--mute-audio`) with `--headless=new`, and
+  sets a clean non-Headless `contextOptions.userAgent`. The removed
+  `cloakbrowser` and `camoufox` providers are rejected with a clear "was removed"
+  error.
 
 `playwright-cli.js` (bin) → `browserProviders.js` (provider selection/config
 generation) → `cliEnhancements.js` (CLI UX: goto/fetch interception, JSON
@@ -73,8 +78,9 @@ Never disable a failing test instead of fixing it.
   provider is active; `contextOptions.userAgent` in generated configs is the
   guarantee.
 - Provenance claims require evidence: `inferProviderDetails` may only claim
-  `cloakbrowser` with a `--fingerprint` arg or its binary path; nothing else
-  is a provider.
+  `patchright` with our headless CLI override signature (`--headless=new` in
+  `args` plus `--headless` in `ignoreDefaultArgs`); a bare channel alone is
+  never a claim.
 - The `package identity` integration test locks name/bin/URLs — renaming
   anything requires updating that test deliberately.
 

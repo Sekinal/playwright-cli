@@ -6,6 +6,7 @@
 
 // @ts-check
 
+const { execFileSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -13,6 +14,18 @@ const path = require('path');
 const providerEnvName = 'PLAYWRIGHT_CLI_BROWSER_PROVIDER';
 const activeProviderEnvName = 'PLAYWRIGHT_CLI_ACTIVE_BROWSER_PROVIDER';
 const configEnvName = 'PLAYWRIGHT_MCP_CONFIG';
+const channelEnvName = 'PLAYWRIGHT_CLI_PATCHRIGHT_CHANNEL';
+const executablePathEnvName = 'PLAYWRIGHT_CLI_PATCHRIGHT_EXECUTABLE_PATH';
+
+/**
+ * Default Chromium CLI flags that Patchright/Playwright injects in headless
+ * mode. Stripping `--headless` and passing `--headless=new` guarantees Chrome's
+ * full new-headless mode instead of legacy headless / headless_shell; stripping
+ * `--hide-scrollbars` and `--mute-audio` avoids headless-only layout/media
+ * fingerprints while keeping `--blink-settings=primaryHoverType=2,...` so
+ * `(hover: hover)` and `(pointer: fine)` still match a desktop browser.
+ */
+const HEADLESS_IGNORE_DEFAULT_ARGS = ['--headless', '--hide-scrollbars', '--mute-audio'];
 
 /**
  * @param {{
@@ -33,22 +46,22 @@ async function configureBrowserProvider(options) {
 
   const sessionClass = options.sessionModule.Session;
   if (!sessionClass || typeof sessionClass.startDaemon !== 'function')
-    throw new Error('Unable to configure CloakBrowser: Session.startDaemon was not found.');
-  const originalStartDaemon = /** @type {typeof sessionClass.startDaemon & { __cloakBrowserProvider?: boolean }} */ (sessionClass.startDaemon);
-  if (originalStartDaemon.__cloakBrowserProvider)
+    throw new Error('Unable to configure Patchright: Session.startDaemon was not found.');
+  const originalStartDaemon = /** @type {typeof sessionClass.startDaemon & { __patchrightProvider?: boolean }} */ (sessionClass.startDaemon);
+  if (originalStartDaemon.__patchrightProvider)
     return { enabled: true };
 
   await (options.activateProvider ?? activateProvider)(state, env);
   sessionClass.startDaemon = async function(/** @type {any[]} */ ...args) {
     // An explicit generated config prevents the default-path config from
-    // overriding the CloakBrowser executable in the daemon (issue #37).
+    // overriding the Patchright browser settings in the daemon (issue #37).
     const cliArgs = args[1];
     if (cliArgs && !cliArgs.config)
       cliArgs.config = env[configEnvName];
     return await originalStartDaemon.apply(this, args);
   };
-  const taggedDaemon = /** @type {typeof sessionClass.startDaemon & { __cloakBrowserProvider?: boolean }} */ (sessionClass.startDaemon);
-  taggedDaemon.__cloakBrowserProvider = true;
+  const taggedDaemon = /** @type {typeof sessionClass.startDaemon & { __patchrightProvider?: boolean }} */ (sessionClass.startDaemon);
+  taggedDaemon.__patchrightProvider = true;
   return { enabled: true };
 }
 
@@ -59,6 +72,7 @@ async function configureBrowserProvider(options) {
  * @returns {{
  *   enabled: boolean,
  *   configDir?: string,
+ *   headed?: boolean,
  *   hostResolverRules?: string | undefined,
  *   dnsServers?: string | undefined,
  * }}
@@ -73,6 +87,7 @@ function createProviderState(command, argv, env) {
   return {
     enabled: true,
     configDir: createConfigDir(),
+    headed: hasFlag(argv, 'headed'),
     hostResolverRules: flagValue(argv, 'host-resolver-rules'),
     dnsServers: flagValue(argv, 'dns-servers'),
   };
@@ -114,9 +129,9 @@ function createConfigDir() {
  * @param {string | undefined} providerOverride
  */
 function resolveProvider(providerOverride) {
-  if (!providerOverride || providerOverride === 'auto' || providerOverride === 'cloakbrowser')
-    return 'cloakbrowser';
-  throw new Error(`Unsupported browser provider '${providerOverride}': other providers were removed. Expected cloakbrowser.`);
+  if (!providerOverride || providerOverride === 'auto' || providerOverride === 'patchright')
+    return 'patchright';
+  throw new Error(`Unsupported browser provider '${providerOverride}': other providers were removed. Expected patchright.`);
 }
 
 /**
@@ -126,27 +141,86 @@ function resolveProvider(providerOverride) {
 async function activateProvider(state, env) {
   delete env.PLAYWRIGHT_MCP_BROWSER;
   delete env.PLAYWRIGHT_MCP_EXECUTABLE_PATH;
-  const config = await cloakBrowserConfig(state);
-  const configPath = path.join(state.configDir ?? createConfigDir(), 'cloakbrowser.json');
+  const config = patchrightBrowserConfig(state, env);
+  const configPath = path.join(state.configDir ?? createConfigDir(), 'patchright.json');
   fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
-  env[activeProviderEnvName] = 'cloakbrowser';
+  env[activeProviderEnvName] = 'patchright';
   env[configEnvName] = configPath;
 }
 
 /**
- * @param {ReturnType<typeof createProviderState>} state
+ * Choose a full Chromium channel so headless mode never falls back to the
+ * stripped `chromium-headless-shell` binary (which leaks `HeadlessChrome` in
+ * `Sec-CH-UA` / `navigator.userAgentData.brands`, zero plugins, and missing
+ * `window.chrome`). Prefers installed Google Chrome when available, otherwise
+ * uses Chrome for Testing (`chrome-for-testing`).
+ *
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string}
  */
-async function cloakBrowserConfig(state) {
-  const { buildLaunchOptions, CHROMIUM_VERSION } = await import('cloakbrowser');
-  const launchOptions = await buildLaunchOptions();
-  const launchArgs = dnsLaunchArgs(state);
-  if (launchArgs.length)
-    launchOptions.args = [...(launchOptions.args ?? []), ...launchArgs];
+function resolvePatchrightChannel(env = process.env) {
+  const override = env[channelEnvName]?.trim();
+  if (override)
+    return override;
+  try {
+    const { registry } = require('patchright-core/lib/coreBundle');
+    const chromePath = registry.findExecutable('chrome')?.executablePath();
+    if (chromePath && fs.existsSync(chromePath))
+      return 'chrome';
+  } catch {
+  }
+  return 'chrome-for-testing';
+}
+
+/**
+ * Build Patchright launchOptions and a non-Headless Chrome User-Agent.
+ *
+ * In headless mode, overrides Patchright/Playwright's default headless CLI
+ * flags (`--headless`, `--hide-scrollbars`, `--mute-audio`) with
+ * `--headless=new` on a full Chrome / Chrome for Testing channel. The clean UA
+ * is supplied via `contextOptions.userAgent` (rather than `--user-agent`, which
+ * empties `navigator.userAgentData.getHighEntropyValues(['fullVersionList'])`).
+ *
+ * @param {{
+ *   headed?: boolean,
+ *   hostResolverRules?: string | undefined,
+ *   dnsServers?: string | undefined,
+ * } | undefined} state
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+function patchrightLaunchConfig(state, env = process.env) {
+  const executablePathOverride = env[executablePathEnvName]?.trim();
+  /** @type {Record<string, any>} */
+  const launchOptions = {};
+  if (executablePathOverride)
+    launchOptions.executablePath = executablePathOverride;
+  else
+    launchOptions.channel = resolvePatchrightChannel(env);
+
+  const args = [];
+  if (!state?.headed) {
+    launchOptions.ignoreDefaultArgs = [...HEADLESS_IGNORE_DEFAULT_ARGS];
+    args.push('--headless=new');
+  }
+  args.push(...dnsLaunchArgs(state));
+  if (args.length)
+    launchOptions.args = args;
+
+  const majorVersion = getChromeMajorVersion(launchOptions.channel, launchOptions.executablePath);
+  return { launchOptions, userAgent: chromeUserAgent(majorVersion) };
+}
+
+/**
+ * @param {ReturnType<typeof createProviderState>} state
+ * @param {NodeJS.ProcessEnv} env
+ */
+function patchrightBrowserConfig(state, env) {
+  const { launchOptions, userAgent } = patchrightLaunchConfig(state, env);
   return mergeDefaultPathConfig({
     browser: {
       browserName: 'chromium',
       launchOptions,
-      contextOptions: { userAgent: chromeUserAgent(CHROMIUM_VERSION.split('.')[0]) },
+      contextOptions: { userAgent },
     },
   });
 }
@@ -167,9 +241,9 @@ function mergeDefaultPathConfig(config) {
   if (!user || typeof user !== 'object' || Array.isArray(user))
     throw new Error(`Invalid ${defaultPath}: expected a config object.`);
   const userLaunch = { ...user.browser?.launchOptions };
-  for (const key of ['executablePath', 'args', 'channel'])
+  for (const key of ['executablePath', 'args', 'channel', 'ignoreDefaultArgs'])
     delete userLaunch[key];
-  writeProviderNotice(process.stderr, `Merged ${path.relative(process.cwd(), defaultPath)} into the CloakBrowser config.`);
+  writeProviderNotice(process.stderr, `Merged ${path.relative(process.cwd(), defaultPath)} into the Patchright config.`);
   return {
     ...user,
     ...config,
@@ -226,12 +300,11 @@ function writeProviderNotice(stderr, message) {
 
 /**
  * Build a platform-appropriate Chrome User-Agent string without the "Headless"
- * marker that anti-bot systems key on. CloakBrowser's --fingerprint flag should
- * handle this, but as a safety net we set an explicit non-headless UA so the
- * browser never sends "HeadlessChrome" even if the binary is a version whose
- * fingerprint engine predates the UA fix.
+ * marker that anti-bot systems key on. Even full Chrome with `--headless=new`
+ * still includes "HeadlessChrome/" in its default User-Agent, so we set an
+ * explicit non-headless UA via `contextOptions.userAgent`.
  *
- * @param {string} majorVersion - Chrome major version (e.g. "146")
+ * @param {string} majorVersion - Chrome major version (e.g. "149")
  * @returns {string}
  */
 function chromeUserAgent(majorVersion) {
@@ -247,13 +320,55 @@ function chromeUserAgent(majorVersion) {
 }
 
 /**
+ * Extract the Chrome major version from the target browser binary, falling back
+ * to the Chromium version pinned by `patchright-core/browsers.json`.
+ *
+ * @param {string | undefined} channel
+ * @param {string | undefined} executablePath
+ * @returns {string}
+ */
+function getChromeMajorVersion(channel, executablePath) {
+  try {
+    let exe = executablePath;
+    if (!exe && channel) {
+      const { registry } = require('patchright-core/lib/coreBundle');
+      const registryName = channel === 'chrome-for-testing' ? 'chromium' : channel;
+      exe = registry.findExecutable(registryName)?.executablePath();
+    }
+    if (exe && fs.existsSync(exe)) {
+      if (process.platform === 'win32') {
+        const entries = fs.readdirSync(path.dirname(exe));
+        const versionDir = entries.find(entry => /^\d+\.\d+\.\d+\.\d+$/.test(entry));
+        if (versionDir)
+          return versionDir.split('.')[0];
+      } else {
+        const output = execFileSync(exe, ['--version'], { encoding: 'utf8', timeout: 5000 });
+        const match = output.match(/(?:Chrome(?: for Testing)?|Chromium)[/ ](\d+)\./);
+        if (match)
+          return match[1];
+      }
+    }
+  } catch {
+  }
+  try {
+    const browsersJsonPath = path.join(path.dirname(require.resolve('patchright-core/package.json')), 'browsers.json');
+    const browsersJson = JSON.parse(fs.readFileSync(browsersJsonPath, 'utf8'));
+    const chromium = browsersJson.browsers?.find((/** @type {any} */ entry) => entry.name === 'chromium');
+    if (typeof chromium?.browserVersion === 'string')
+      return chromium.browserVersion.split('.')[0];
+  } catch {
+  }
+  return '149';
+}
+
+/**
  * Build Chromium launch args for DNS override flags. `--host-resolver-rules`
  * pins hostname→IP resolution (e.g. `MAP example.com 1.2.3.4`). There is no
  * stable Chromium flag for custom DNS servers; `--dns-servers` is accepted for
  * API compatibility but maps to `--host-resolver-rules` with an explicit
  * MAP rule.
  *
- * @param {ReturnType<typeof createProviderState> | undefined} state
+ * @param {{ hostResolverRules?: string | undefined } | undefined} state
  * @returns {string[]}
  */
 function dnsLaunchArgs(state) {
@@ -261,21 +376,20 @@ function dnsLaunchArgs(state) {
     return [`--host-resolver-rules=${state.hostResolverRules}`];
   return [];
 }
+
 /**
  * @param {string} provider
  * @param {(packageName: string) => string} [installedVersion]
  */
 function providerVersion(provider, installedVersion = installedProviderVersion) {
-  return installedVersion(provider);
+  const packageName = provider === 'patchright' ? 'patchright-core' : provider;
+  return installedVersion(packageName);
 }
 
 /**
  * @param {string} packageName
  */
 function installedProviderVersion(packageName) {
-  // CloakBrowser exports only ESM entry points, not its package.json. Read the
-  // installed manifest from Node's package search paths instead of reporting
-  // a dependency range from our own manifest as an installed version.
   for (const directory of require.resolve.paths(packageName) ?? []) {
     const manifest = path.join(directory, packageName, 'package.json');
     if (!fs.existsSync(manifest))
@@ -289,10 +403,13 @@ function installedProviderVersion(packageName) {
 }
 
 module.exports = {
+  HEADLESS_IGNORE_DEFAULT_ARGS,
   configureBrowserProvider,
   chromeUserAgent,
   createProviderState,
   resolveProvider,
+  resolvePatchrightChannel,
+  patchrightLaunchConfig,
   hasExplicitBrowserConfig,
   providerVersion,
 };

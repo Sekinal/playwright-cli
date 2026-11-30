@@ -162,13 +162,13 @@ playwright-cli fetch <url> [opts]    # raw body on stdout, composes with jq
 ```
 
 `fetch` runs through fingerprint-matched plain-HTTP engines (`node-wreq`, `httpcloak`) without
-opening a browser. Default `wreq` escalates to the CloakBrowser session only when a challenge is
+opening a browser. Default `wreq` escalates to the Patchright session only when a challenge is
 detected; challenge-heavy or JS-rendered pages require an open session.
 
 ### Scraping
 
 ```bash
-playwright-cli scrape <url> [opts]   # render through CloakBrowser via Crawlee
+playwright-cli scrape <url> [opts]   # render through Patchright via Crawlee
   --crawl                            follow same-origin links (rate-limited, deduped)
   --max-requests=<N>                 max pages (default 1, or 20 with --crawl)
   --max-depth=<N>                    max link depth with --crawl
@@ -235,12 +235,12 @@ playwright-cli --raw localstorage-get theme
 For deterministic agent output, pass `--json`. Page commands return
 `{ ok, url, title, result, console, provider }`; provider-managed sessions report the active provider
 and version, while explicitly configured sessions use `null`. Failures preserve the same shape, add
-`error`, and exit nonzero. Session listing and JSON output recover CloakBrowser provenance
+`error`, and exit nonzero. Session listing and JSON output recover Patchright provenance
 from browser configuration when sidecar metadata is absent.
 `eval --output=<file>` writes raw string values without JSON escaping and returns an absolute result
 path; use `--filename=<file>` for upstream JSON serialization.
 
-CloakBrowser is the sole browser provider and is selected by default; the removed `patchright` and
+Patchright is the sole browser provider and is selected by default; the removed `cloakbrowser` and
 `camoufox` providers are rejected with a clear error. Explicit invocation-level `--browser`,
 `--config`, and `PLAYWRIGHT_MCP_CONFIG` skip provider selection. Ambient upstream variables such as
 `PLAYWRIGHT_MCP_BROWSER` do not skip stealth selection — only the invocation-level settings above
