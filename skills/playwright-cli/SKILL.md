@@ -246,6 +246,16 @@ Patchright is the sole browser provider and is selected by default; the removed 
 `PLAYWRIGHT_MCP_BROWSER` do not skip stealth selection — only the invocation-level settings above
 do. An explicit provider selection overrides upstream browser environment variables for that launch.
 
+### Known limitations
+
+- `fetch --engine=browser` runs the request inside the current tab, so it is origin-bound: a
+  cross-origin response without CORS headers cannot be read. Prefer `--engine=wreq` or
+  `--engine=httpcloak` for cross-origin targets; the CLI diagnoses the CORS case explicitly.
+- Under Patchright, `Runtime.enable` is suppressed for stealth so page console events are not
+  delivered; `console` reports `captureUnavailable` with a hint when it has no messages; an empty
+  list does not mean the page
+  logged nothing. Use `eval` to read application state.
+
 ```bash
 playwright-cli list --json
 playwright-cli goto https://example.com --timeout=5 --json
@@ -453,3 +463,11 @@ playwright-cli show --annotate
 * **Tracing** [references/tracing.md](references/tracing.md)
 * **Video recording** [references/video-recording.md](references/video-recording.md)
 * **Inspecting element attributes** [references/element-attributes.md](references/element-attributes.md)
+
+## Session cleanup
+
+Close named sessions when finished: `playwright-cli -s=<name> close`. Use
+`list --all` to discover sessions across workspaces and `close-all` to close
+the current workspace. A session-count warning is a prompt to clean up unused
+browsers; it does not prevent opening another session. Owned browsers expire
+after 30 idle minutes by default, with active commands protected.

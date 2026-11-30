@@ -305,15 +305,18 @@ function writeProviderNotice(stderr, message) {
  * explicit non-headless UA via `contextOptions.userAgent`.
  *
  * @param {string} majorVersion - Chrome major version (e.g. "149")
+ * @param {string} [platform] - effective platform, or the host OS
  * @returns {string}
  */
-function chromeUserAgent(majorVersion) {
-  const platform = process.platform;
+function chromeUserAgent(majorVersion, platform = /** @type {string} */ (process.platform)) {
+  // Derive the UA platform from the effective platform (`windows`/`macos`/
+  // `linux` or Node `win32`/`darwin`/`linux` spellings) so UA and
+  // navigator.userAgentData.platform agree (issue #56).
   let platformToken;
-  if (platform === 'darwin')
-    platformToken = 'Macintosh; Intel Mac OS X 10_15_7';
-  else if (platform === 'win32')
+  if (platform === 'win32' || platform === 'windows')
     platformToken = 'Windows NT 10.0; Win64; x64';
+  else if (platform === 'darwin' || platform === 'macos')
+    platformToken = 'Macintosh; Intel Mac OS X 10_15_7';
   else
     platformToken = 'X11; Linux x86_64';
   return `Mozilla/5.0 (${platformToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${majorVersion}.0.0.0 Safari/537.36`;

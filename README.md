@@ -164,6 +164,18 @@ The dashboard opens a window with two views:
 
 From the grid you can also close running sessions or delete data for inactive ones.
 
+### Known limitations
+
+- **Browser-engine fetch is origin-bound.** `fetch --engine=browser` performs the request inside the
+  current tab, so it inherits that page's origin policy: a cross-origin response without CORS headers
+  cannot be read (the request reaches the server, but the browser refuses to expose it). The CLI
+  reports this explicitly; use the default `--engine=wreq` (or `--engine=httpcloak`) for cross-origin
+  targets, which are not CORS-bound.
+- **Console capture is unavailable under Patchright.** Patchright suppresses `Runtime.enable` for
+  stealth and does not deliver page console events, so `console` reports `captureUnavailable` with
+  a hint when it has no messages;
+  an empty list does not prove the page logged nothing. Read application state with `eval` instead.
+
 ## Commands
 
 ### Core
@@ -717,3 +729,22 @@ The installed skill includes detailed reference guides for common tasks:
 * **Tracing** — record and inspect execution traces
 * **Video recording** — capture browser session videos
 * **Inspecting element attributes** — get element id, class, or any attribute not visible in the snapshot
+
+### Browser session lifetime
+
+CLI-launched browsers close after **30 minutes without a connected command**.
+Each completed command resets the idle timer; a running command is allowed to
+finish. Set `PLAYWRIGHT_CLI_IDLE_TIMEOUT` to a number of seconds to change this,
+or `0` to keep sessions open indefinitely. Persistent profiles retain their data
+when the browser expires. Attached browsers are excluded.
+
+Opening a browser warns on stderr when **8 or more managed sessions** are running
+across workspaces. This is a warning, not a cap: new sessions remain allowed.
+Set `PLAYWRIGHT_CLI_SESSION_WARNING_THRESHOLD` to change the threshold, or `0` to
+disable the warning. Use `list --all` to discover sessions, `-s=<name> close` to
+close one, and `close-all` to close the current workspace's sessions.
+
+On Unix, a managed daemon also shuts down if its CLI socket disappears. Stale
+lifecycle records are pruned when another browser is opened. These protections
+apply to daemons started by this version; close older sessions explicitly and
+reopen them to adopt the new lifetime policy.

@@ -10,3 +10,6 @@
 !FIREFOX.md
 !skillCheck.js
 !skills/**
+
+!sessionLifecycle.js
+!sessionLifecyclePreload.js
